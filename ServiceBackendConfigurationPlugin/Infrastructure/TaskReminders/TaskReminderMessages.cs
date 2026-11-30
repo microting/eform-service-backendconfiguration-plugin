@@ -67,8 +67,13 @@ public static class TaskReminderMessages
         return left < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : left;
     }
 
-    /// <summary>The visible "task starts soon" reminder for one device token.</summary>
-    public static Message TaskDue(TaskNotification row, string fcmToken, DateTime nowUtc)
+    /// <summary>
+    /// The visible "task starts soon" reminder for one device token. With <paramref name="badge"/> it
+    /// also carries the worker's open-task count for the app icon: APNs <c>aps.badge</c> and the Android
+    /// notification count (0 clears an iPhone's icon). Without it the message is exactly as before
+    /// badges existed, which is what released apps (never opted in) get.
+    /// </summary>
+    public static Message TaskDue(TaskNotification row, string fcmToken, DateTime nowUtc, int? badge = null)
     {
         var tag = Tag(row);
         var data = new Dictionary<string, string>
@@ -101,7 +106,7 @@ public static class TaskReminderMessages
             {
                 Priority = Priority.High,
                 TimeToLive = Until(row.PlannedStartUtc, nowUtc),
-                Notification = new AndroidNotification { ChannelId = Channel, Tag = tag }
+                Notification = new AndroidNotification { ChannelId = Channel, Tag = tag, NotificationCount = badge }
             },
             Apns = new ApnsConfig
             {
@@ -110,7 +115,7 @@ public static class TaskReminderMessages
                     ["apns-collapse-id"] = tag,
                     ["apns-expiration"] = Epoch(row.PlannedStartUtc)
                 },
-                Aps = new Aps { ThreadId = Channel }
+                Aps = new Aps { ThreadId = Channel, Badge = badge }
             }
         };
     }

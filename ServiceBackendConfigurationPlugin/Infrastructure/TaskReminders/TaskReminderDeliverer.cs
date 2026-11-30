@@ -46,6 +46,8 @@ namespace ServiceBackendConfigurationPlugin.Infrastructure.TaskReminders;
 /// <item>claim up to <see cref="MaxRowsPerPass"/> due rows with a <see cref="Lease"/>;</item>
 /// <item>a reminder (Sending) is sent as a visible message to every opted-in eForm token of the row's
 /// site, and never at or after its planned start (then it is Expired);</item>
+/// <item>a reminder carries the worker's app-icon count (<see cref="BadgeCountAsync"/>) to tokens that
+/// opted in to it (<c>AppBadge</c>) only; every other token gets the reminder exactly as before;</item>
 /// <item>a withdraw (Withdrawing) is sent as a silent message to every live eForm token of the site, opted in or not (see SelectRecipientTokens), until 24 hours
 /// after the planned start;</item>
 /// <item>each claimed row gets exactly one Mark* call; a Mark* refused because the claim is stale
@@ -71,6 +73,12 @@ public sealed class TaskReminderDeliverer
     public static readonly TimeSpan WithdrawWindow = TimeSpan.FromHours(24);
 
     public static readonly TimeSpan MaxBackOff = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// A worker's open-task count (<see cref="WorkerTaskBadgeCount"/>) older than this is unknown: the
+    /// reminder then carries no app-icon badge rather than a stale number.
+    /// </summary>
+    public static readonly TimeSpan MaxBadgeAge = TimeSpan.FromHours(3);
 
     /// <summary>The longest one FCM call may take.</summary>
     public static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(10);
@@ -207,6 +215,11 @@ public sealed class TaskReminderDeliverer
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
+        // Read once per reminder, and only when some phone can show it (released apps never opt in).
+        var badge = !withdraw && tokens.Any(t => t.AppBadge)
+            ? await BadgeCountAsync(db, row, now, cancellationToken).ConfigureAwait(false)
+            : null;
+
         var delivered = 0;
         var pruned = 0;
         var tooLate = false;
@@ -228,7 +241,7 @@ public sealed class TaskReminderDeliverer
             var messages = chunk
                 .Select(t => withdraw
                     ? TaskReminderMessages.TaskWithdrawn(row, t.FcmToken, sendNow)
-                    : TaskReminderMessages.TaskDue(row, t.FcmToken, sendNow))
+                    : TaskReminderMessages.TaskDue(row, t.FcmToken, sendNow, t.AppBadge ? badge : null))
                 .ToList();
 
             IReadOnlyList<TaskReminderSendOutcome> outcomes;
@@ -373,6 +386,32 @@ public sealed class TaskReminderDeliverer
         await MarkAsync(row, "failed", TaskNotificationOutbox.MarkFailedAsync(db, row, failure, now, cancellationToken),
             tally, t => t.Failed++).ConfigureAwait(false);
         _log($"warn: TaskReminderDeliverer: row {row.Id} site {row.SdkSiteId}: failed ({failure}), {pruned} dead token(s) removed");
+    }
+
+    /// <summary>
+    /// The worker's open-task count for the app icon, or null when there is none, it is older than
+    /// <see cref="MaxBadgeAge"/>, or it cannot be read: a badge problem never holds a reminder back.
+    /// </summary>
+    private async Task<int?> BadgeCountAsync(
+        BackendConfigurationPnDbContext db, TaskNotification row, DateTime now, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var count = await db.WorkerTaskBadgeCounts.AsNoTracking()
+                .Where(x => x.SdkSiteId == row.SdkSiteId)
+                .Select(x => new { x.OpenTaskCount, x.ComputedAtUtc })
+                .FirstOrDefaultAsync(cancellationToken)
+                .ConfigureAwait(false);
+            return count != null && count.OpenTaskCount >= 0 && now - count.ComputedAtUtc <= MaxBadgeAge
+                ? count.OpenTaskCount
+                : null;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            LogThrottled("badge-read",
+                $"warn: TaskReminderDeliverer: row {row.Id} site {row.SdkSiteId}: app-icon count could not be read ({e.GetType().Name}); reminder sent without it (logged at most once an hour)");
+            return null;
+        }
     }
 
     /// <summary>Too late: a reminder is Expired (never sent at or after the start), a withdraw Failed.</summary>

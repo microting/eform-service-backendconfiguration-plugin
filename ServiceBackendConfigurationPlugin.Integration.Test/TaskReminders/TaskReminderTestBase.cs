@@ -62,6 +62,7 @@ public abstract class TaskReminderTestBase
         await db.TaskNotifications.ExecuteDeleteAsync();
         await db.DeviceTokenVersions.ExecuteDeleteAsync();
         await db.DeviceTokens.ExecuteDeleteAsync();
+        await db.WorkerTaskBadgeCounts.ExecuteDeleteAsync();
         await db.PluginConfigurationValues
             .Where(x => x.Name == TaskReminderDeliveryLoop.ServiceAccountJsonKey)
             .ExecuteDeleteAsync();
@@ -101,13 +102,13 @@ public abstract class TaskReminderTestBase
 
     protected static async Task<DeviceToken> TokenAsync(
         int sdkSiteId, string fcmToken, string appId = TaskReminderDeliverer.EformAppId, bool taskReminders = true,
-        bool removed = false)
+        bool removed = false, bool appBadge = false, string platform = "android")
     {
         await using var db = DbHelper.GetDbContext();
         var token = new DeviceToken
         {
             AppId = appId, InstallationId = Guid.NewGuid().ToString("N"), FcmToken = fcmToken, SdkSiteId = sdkSiteId,
-            Platform = "android", TaskReminders = taskReminders,
+            Platform = platform, TaskReminders = taskReminders, AppBadge = appBadge,
         };
         await token.Create(db);
         if (removed)
@@ -116,6 +117,18 @@ public abstract class TaskReminderTestBase
         }
 
         return token;
+    }
+
+    /// <summary>The worker's open-task count, as the web host's counter stores it.</summary>
+    protected static async Task SeedBadgeCountAsync(int sdkSiteId, int openTaskCount, DateTime computedAt)
+    {
+        await using var db = DbHelper.GetDbContext();
+        db.WorkerTaskBadgeCounts.Add(new WorkerTaskBadgeCount
+        {
+            SdkSiteId = sdkSiteId, OpenTaskCount = openTaskCount, ComputedAtUtc = computedAt,
+            CreatedAtUtc = computedAt, UpdatedAtUtc = computedAt
+        });
+        await db.SaveChangesAsync();
     }
 
     protected static async Task<string> TokenStateAsync(int tokenId)
