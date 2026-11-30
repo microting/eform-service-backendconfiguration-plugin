@@ -59,8 +59,8 @@ public class TaskReminderBadgeTests : TaskReminderTestBase
     {
         await TokenAsync(31, "ios", platform: "ios", appBadge: true);
         await TokenAsync(31, "android", platform: "android", appBadge: true);
-        await BadgeCountAsync(31, 4, computedAt: Now.AddMinutes(-30));
-        await BadgeCountAsync(32, 9, computedAt: Now); // another worker's count is never used
+        await SeedBadgeCountAsync(31, 4, computedAt: Now.AddMinutes(-30));
+        await SeedBadgeCountAsync(32, 9, computedAt: Now); // another worker's count is never used
         await PlanAsync();
 
         var result = await RunAsync();
@@ -84,7 +84,7 @@ public class TaskReminderBadgeTests : TaskReminderTestBase
     {
         await TokenAsync(31, "released-app", platform: "ios", appBadge: false);
         await TokenAsync(31, "badge-app", platform: "ios", appBadge: true);
-        await BadgeCountAsync(31, 2, computedAt: Now);
+        await SeedBadgeCountAsync(31, 2, computedAt: Now);
         var row = await PlanAsync();
 
         await RunAsync();
@@ -100,7 +100,7 @@ public class TaskReminderBadgeTests : TaskReminderTestBase
     public async Task CountExactlyThreeHoursOld_IsStillUsed()
     {
         await TokenAsync(31, "t", appBadge: true);
-        await BadgeCountAsync(31, 5, computedAt: Now - TimeSpan.FromHours(3));
+        await SeedBadgeCountAsync(31, 5, computedAt: Now - TimeSpan.FromHours(3));
         await PlanAsync();
 
         await RunAsync();
@@ -114,7 +114,7 @@ public class TaskReminderBadgeTests : TaskReminderTestBase
     {
         await TokenAsync(31, "ios", platform: "ios", appBadge: true);
         await TokenAsync(31, "android", platform: "android", appBadge: true);
-        await BadgeCountAsync(31, 5, computedAt: Now - TimeSpan.FromHours(3) - TimeSpan.FromSeconds(1));
+        await SeedBadgeCountAsync(31, 5, computedAt: Now - TimeSpan.FromHours(3) - TimeSpan.FromSeconds(1));
         var row = await PlanAsync();
 
         var result = await RunAsync();
@@ -143,7 +143,7 @@ public class TaskReminderBadgeTests : TaskReminderTestBase
     public async Task ZeroCount_IsSentExplicitly_SoTheIconIsCleared()
     {
         await TokenAsync(31, "ios", platform: "ios", appBadge: true);
-        await BadgeCountAsync(31, 0, computedAt: Now);
+        await SeedBadgeCountAsync(31, 0, computedAt: Now);
         await PlanAsync();
 
         await RunAsync();
@@ -156,7 +156,7 @@ public class TaskReminderBadgeTests : TaskReminderTestBase
     public async Task Withdraw_ToABadgeToken_CarriesNoBadge()
     {
         await TokenAsync(31, "t", platform: "ios", appBadge: true);
-        await BadgeCountAsync(31, 3, computedAt: Now);
+        await SeedBadgeCountAsync(31, 3, computedAt: Now);
         var row = await PlanAsync();
         await RunAsync(); // sent
         await using (var db = DbHelper.GetDbContext())

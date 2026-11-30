@@ -120,7 +120,7 @@ public abstract class TaskReminderTestBase
     }
 
     /// <summary>The worker's open-task count, as the web host's counter stores it.</summary>
-    protected static async Task BadgeCountAsync(int sdkSiteId, int openTaskCount, DateTime computedAt)
+    protected static async Task SeedBadgeCountAsync(int sdkSiteId, int openTaskCount, DateTime computedAt)
     {
         await using var db = DbHelper.GetDbContext();
         db.WorkerTaskBadgeCounts.Add(new WorkerTaskBadgeCount
