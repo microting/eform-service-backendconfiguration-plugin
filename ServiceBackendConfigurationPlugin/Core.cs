@@ -258,14 +258,12 @@ public class Core : ISdkEventHandler
                 _coreStatChanging = false;
 
                 StartSdkCoreSqlOnly(sdkConnectionString);
-                Console.WriteLine($"Connection string: {sdkConnectionString}");
 
                 var rabbitmqHost = _sdkCore.GetSdkSetting(Settings.rabbitMqHost).GetAwaiter().GetResult();
                 Console.WriteLine($"info: rabbitmqHost: {rabbitmqHost}");
                 var rabbitMqUser = _sdkCore.GetSdkSetting(Settings.rabbitMqUser).GetAwaiter().GetResult();
                 Console.WriteLine($"info: rabbitMqUser: {rabbitMqUser}");
                 var rabbitMqPassword = _sdkCore.GetSdkSetting(Settings.rabbitMqPassword).GetAwaiter().GetResult();
-                Console.WriteLine($"info: rabbitMqPassword: {rabbitMqPassword}");
 
                 // var rabbitmqHost = connectionString.Contains("frontend")
                 //     ? $"frontend-{dbPrefix}-rabbitmq"
