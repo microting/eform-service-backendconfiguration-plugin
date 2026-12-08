@@ -25,6 +25,7 @@ SOFTWARE.
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using FirebaseAdmin;
 using FirebaseAdmin.Messaging;
@@ -34,6 +35,8 @@ using Microting.EformBackendConfigurationBase.Infrastructure.Data;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities;
 using Sentry;
 using ServiceBackendConfigurationPlugin.Infrastructure.Helpers;
+
+[assembly: InternalsVisibleTo("ServiceBackendConfigurationPlugin.Integration.Test")]
 
 namespace ServiceBackendConfigurationPlugin.Scheduler.Jobs;
 
@@ -77,10 +80,10 @@ namespace ServiceBackendConfigurationPlugin.Scheduler.Jobs;
 /// </summary>
 public class AdhocReminderJob : IJob
 {
-    private const string FeatureFlagKey =
+    public const string FeatureFlagKey =
         "BackendConfigurationSettings:AdhocReminderPushEnabled";
 
-    private const string ServiceAccountJsonKey =
+    public const string ServiceAccountJsonKey =
         "BackendConfigurationSettings:AdhocFirebaseServiceAccountJson";
 
     // Must match the Android notification channel the mobile app creates.
@@ -123,10 +126,20 @@ public class AdhocReminderJob : IJob
     private static bool _missingCredentialsLogged;
 
     private readonly BackendConfigurationDbContextHelper _dbContextHelper;
+    private readonly IAdhocReminderSender _sender;
+    private readonly TimeProvider _time;
 
-    public AdhocReminderJob(BackendConfigurationDbContextHelper dbContextHelper)
+    /// <summary>
+    /// <paramref name="time"/> is read as <see cref="TimeProvider.GetLocalNow"/>: production passes
+    /// <see cref="TimeProvider.System"/> (registered by ChemicalJobsInstaller), whose local time is
+    /// <see cref="DateTime.Now"/>'s wall clock. Tests pass a fixed clock and a fake sender.
+    /// </summary>
+    public AdhocReminderJob(
+        BackendConfigurationDbContextHelper dbContextHelper, IAdhocReminderSender sender, TimeProvider time)
     {
         _dbContextHelper = dbContextHelper;
+        _sender = sender;
+        _time = time;
     }
 
     public async Task Execute()
@@ -142,7 +155,8 @@ public class AdhocReminderJob : IJob
         }
     }
 
-    private async Task ExecuteInner()
+    // Internal so AdhocReminderJobTests can run the tick without Execute's catch-all.
+    internal async Task ExecuteInner()
     {
         await using var db = _dbContextHelper.GetDbContext();
 
@@ -155,7 +169,7 @@ public class AdhocReminderJob : IJob
 
         // Reminder instants are defined in server-local time by design
         // (Europe/Copenhagen deployments).
-        var now = DateTime.Now;
+        var now = _time.GetLocalNow().DateTime;
 
         var candidates = await db.AdhocTasks
             .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
@@ -201,13 +215,13 @@ public class AdhocReminderJob : IJob
 
         _missingCredentialsLogged = false;
 
-        var messaging = EnsureAdhocMessaging(serviceAccountJson);
+        _sender.Prepare(serviceAccountJson);
 
         foreach (var (task, isDeadline) in dueReminders)
         {
             try
             {
-                await SendReminderForTask(db, messaging, task, isDeadline, now);
+                await SendReminderForTask(db, serviceAccountJson, task, isDeadline, now);
             }
             catch (Exception e)
             {
@@ -282,8 +296,8 @@ public class AdhocReminderJob : IJob
                && outcomes.All(x => x == MessagingErrorCode.SenderIdMismatch);
     }
 
-    private static async Task SendReminderForTask(
-        BackendConfigurationPnDbContext db, FirebaseMessaging messaging,
+    private async Task SendReminderForTask(
+        BackendConfigurationPnDbContext db, string serviceAccountJson,
         AdhocTaskEntity task, bool isDeadlineReminder, DateTime now)
     {
         // PropertyWorker.WorkerId and AdhocTaskAssignment.WorkerId are both
@@ -361,10 +375,10 @@ public class AdhocReminderJob : IJob
             for (var offset = 0; offset < messages.Count; offset += FcmBatchLimit)
             {
                 var chunk = messages.Skip(offset).Take(FcmBatchLimit).ToList();
-                var batch = await messaging.SendEachAsync(chunk);
+                var responses = await _sender.SendEachAsync(serviceAccountJson, chunk);
 
-                var outcomes = batch.Responses
-                    .Select(x => x.IsSuccess ? null : x.Exception?.MessagingErrorCode)
+                var outcomes = responses
+                    .Select(x => x.Success ? null : x.ErrorCode)
                     .ToList();
 
                 if (IsCredentialFaultBatch(outcomes))
@@ -380,9 +394,9 @@ public class AdhocReminderJob : IJob
                     continue;
                 }
 
-                for (var i = 0; i < batch.Responses.Count; i++)
+                for (var i = 0; i < responses.Count; i++)
                 {
-                    if (batch.Responses[i].IsSuccess)
+                    if (responses[i].Success)
                     {
                         deliveredCount++;
                         continue;
