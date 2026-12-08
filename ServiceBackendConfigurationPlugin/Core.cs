@@ -299,6 +299,7 @@ public class Core : ISdkEventHandler
                     , new RebusInstaller(dbPrefix, connectionString, _maxParallelism, _numberOfWorkers, rabbitMqUser, rabbitMqPassword, rabbitmqHost)
                 );
                 _container.Register(Component.For<SearchListJob>());
+                _container.Register(Component.For<IAdhocReminderSender>().ImplementedBy<FirebaseAdhocReminderSender>());
                 _container.Register(Component.For<AdhocReminderJob>());
                 _container.Register(Component.For<TailBiteDailyJob>());
                 _container.Register(Component.For<DriveChannelRenewalJob>());
