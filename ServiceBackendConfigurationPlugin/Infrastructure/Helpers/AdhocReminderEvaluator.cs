@@ -30,9 +30,10 @@ namespace ServiceBackendConfigurationPlugin.Infrastructure.Helpers;
 /// <summary>
 /// Pure due-instant evaluation for adhoc-task reminder pushes.
 ///
-/// A reminder instant is the reminder DATE (VisibleFrom/Deadline) at
-/// <c>*ReminderTimeMinutes</c> from midnight (default 480 = 08:00), compared
-/// in server-local time. A reminder is DUE when <paramref name="now"/> has
+/// A reminder instant is the reminder DATE (VisibleFrom / the tenant-local
+/// deadline date) at <c>*ReminderTimeMinutes</c> from midnight (default
+/// 480 = 08:00), compared in tenant-local wall-clock time (the job converts
+/// UTC now into the tenant zone before calling). A reminder is DUE when <paramref name="now"/> has
 /// passed the instant AND the corresponding <c>Last*ReminderSentAt</c> marker
 /// has not been written at/after that instant — the marker comparison is what
 /// makes the hourly <see cref="Scheduler.Jobs.AdhocReminderJob"/> idempotent.
@@ -70,16 +71,20 @@ public static class AdhocReminderEvaluator
     /// <summary>
     /// Returns the due instant for the deadline reminder when a send is
     /// currently due, otherwise null.
+    ///
+    /// <paramref name="deadlineDate"/> is the tenant-local deadline date the
+    /// caller resolved (<c>DeadlineDate</c>, else the legacy <c>Deadline</c>
+    /// read in the tenant zone); <c>task.Deadline</c> is not read here.
     /// </summary>
-    public static DateTime? DueDeadlineReminderInstant(AdhocTaskEntity task, DateTime now)
+    public static DateTime? DueDeadlineReminderInstant(AdhocTaskEntity task, DateOnly? deadlineDate, DateTime now)
     {
-        if (!task.DeadlineReminder || task.Deadline == null)
+        if (!task.DeadlineReminder || deadlineDate == null)
         {
             return null;
         }
 
-        var deadlineDate = task.Deadline.Value.Date;
-        var firstInstant = deadlineDate.AddMinutes(task.DeadlineReminderTimeMinutes);
+        var deadlineDay = deadlineDate.Value.ToDateTime(TimeOnly.MinValue);
+        var firstInstant = deadlineDay.AddMinutes(task.DeadlineReminderTimeMinutes);
         if (now < firstInstant)
         {
             return null;
@@ -99,7 +104,7 @@ public static class AdhocReminderEvaluator
         // been reached — a slot missed for a whole day is skipped, not
         // replayed the following morning.
         DateTime currentInstant;
-        if (now.Date == deadlineDate)
+        if (now.Date == deadlineDay)
         {
             currentInstant = firstInstant;
         }

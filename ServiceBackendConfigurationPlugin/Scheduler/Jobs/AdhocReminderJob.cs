@@ -33,6 +33,9 @@ using Microsoft.EntityFrameworkCore;
 using Microting.eForm.Infrastructure.Constants;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities;
+using Microting.EformBackendConfigurationBase.Infrastructure.Enum;
+using AdhocDeadline = Microting.EformBackendConfigurationBase.Infrastructure.Helpers.AdhocDeadline;
+using AdhocTimeZone = Microting.EformBackendConfigurationBase.Infrastructure.Helpers.AdhocTimeZone;
 using Sentry;
 using ServiceBackendConfigurationPlugin.Infrastructure.Helpers;
 
@@ -50,7 +53,11 @@ namespace ServiceBackendConfigurationPlugin.Scheduler.Jobs;
 /// ComplianceOverdueMovementEnabled) — exits quietly when disabled/unset.
 ///
 /// Due evaluation is delegated to <see cref="AdhocReminderEvaluator"/> in
-/// server-local time. Recipients are the SDK Site ids on the task's
+/// tenant-local wall-clock time: the tenant zone comes from
+/// <c>BackendConfigurationSettings:AdhocTimeZone</c> (base
+/// <c>AdhocTimeZone</c>, fallback Europe/Copenhagen), never the server's own
+/// zone. Only tasks in Status New or InProgress are reminded — not "fordel"
+/// (ToDistribute), Done or Archived. Recipients are the SDK Site ids on the task's
 /// non-removed <c>AdhocTaskAssignments</c>, widened to all non-removed
 /// <c>PropertyWorkers</c> of the task's property when
 /// <c>ExecutionRule == 1</c> (everyone). Both of those columns are called
@@ -59,7 +66,10 @@ namespace ServiceBackendConfigurationPlugin.Scheduler.Jobs;
 /// Created) matched on <c>SdkSiteId</c> — see
 /// <see cref="SelectRecipientTokens"/>.
 ///
-/// Idempotency: the task's <c>Last*ReminderSentAt</c> marker is written per
+/// Idempotency: the task's <c>Last*ReminderSentAt</c> marker (tenant-local
+/// wall clock, the unit the evaluator compares in) is written as a direct
+/// column update — no Version row, no UpdatedAt bump, so a reminder is not a
+/// change the apps' delta sync or the history sees — per
 /// <see cref="AdhocReminderEvaluator.ShouldWriteMarker"/> — only after a send
 /// attempt with no transient failures, and (for one-shot reminders) only when
 /// at least one device was actually delivered to; a one-shot reminder with
@@ -130,9 +140,9 @@ public class AdhocReminderJob : IJob
     private readonly TimeProvider _time;
 
     /// <summary>
-    /// <paramref name="time"/> is read as <see cref="TimeProvider.GetLocalNow"/>: production passes
-    /// <see cref="TimeProvider.System"/> (registered by ChemicalJobsInstaller), whose local time is
-    /// <see cref="DateTime.Now"/>'s wall clock. Tests pass a fixed clock and a fake sender.
+    /// <paramref name="time"/> is read as <see cref="TimeProvider.GetUtcNow"/> and converted into the
+    /// tenant zone; the server's local zone is never used. Production passes <see cref="TimeProvider.System"/>
+    /// (registered by ChemicalJobsInstaller). Tests pass a fixed clock and a fake sender.
     /// </summary>
     public AdhocReminderJob(
         BackendConfigurationDbContextHelper dbContextHelper, IAdhocReminderSender sender, TimeProvider time)
@@ -167,29 +177,34 @@ public class AdhocReminderJob : IJob
             return;
         }
 
-        // Reminder instants are defined in server-local time by design
-        // (Europe/Copenhagen deployments).
-        var now = _time.GetLocalNow().DateTime;
+        // Reminder instants are tenant-local wall clock (spec §8).
+        var zone = await AdhocTimeZone.ResolveAsync(db);
+        var now = TimeZoneInfo.ConvertTimeFromUtc(_time.GetUtcNow().UtcDateTime, zone);
 
+        // Status decides (spec §8, p1-s0-03). The booleans stay as a guard for a row an old build
+        // completed or archived without moving Status, until the Status re-sync has run on the tenant.
         var candidates = await db.AdhocTasks
             .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
+            .Where(x => x.Status == AdhocTaskStatus.New || x.Status == AdhocTaskStatus.InProgress)
             .Where(x => !x.Completed)
             .Where(x => !x.Archived)
             .Where(x => (x.VisibleReminder && x.VisibleFrom != null)
-                        || (x.DeadlineReminder && x.Deadline != null))
+                        || (x.DeadlineReminder && (x.Deadline != null || x.DeadlineDate != null)))
             .ToListAsync();
 
-        var dueReminders = new List<(AdhocTaskEntity Task, bool IsDeadline)>();
+        var dueReminders = new List<(AdhocTaskEntity Task, DateOnly? DeadlineDate)>();
         foreach (var task in candidates)
         {
             if (AdhocReminderEvaluator.DueVisibleReminderInstant(task, now) != null)
             {
-                dueReminders.Add((task, false));
+                dueReminders.Add((task, null));
             }
 
-            if (AdhocReminderEvaluator.DueDeadlineReminderInstant(task, now) != null)
+            var deadlineDate = task.DeadlineDate
+                               ?? (task.Deadline is { } deadline ? AdhocDeadline.FromLegacy(deadline, zone) : null);
+            if (AdhocReminderEvaluator.DueDeadlineReminderInstant(task, deadlineDate, now) != null)
             {
-                dueReminders.Add((task, true));
+                dueReminders.Add((task, deadlineDate));
             }
         }
 
@@ -217,11 +232,11 @@ public class AdhocReminderJob : IJob
 
         _sender.Prepare(serviceAccountJson);
 
-        foreach (var (task, isDeadline) in dueReminders)
+        foreach (var (task, deadlineDate) in dueReminders)
         {
             try
             {
-                await SendReminderForTask(db, serviceAccountJson, task, isDeadline, now);
+                await SendReminderForTask(db, serviceAccountJson, task, deadlineDate, now);
             }
             catch (Exception e)
             {
@@ -298,8 +313,11 @@ public class AdhocReminderJob : IJob
 
     private async Task SendReminderForTask(
         BackendConfigurationPnDbContext db, string serviceAccountJson,
-        AdhocTaskEntity task, bool isDeadlineReminder, DateTime now)
+        AdhocTaskEntity task, DateOnly? deadlineDate, DateTime now)
     {
+        // A deadline reminder carries its resolved tenant-local date; a visible-from reminder carries none.
+        var isDeadlineReminder = deadlineDate != null;
+
         // PropertyWorker.WorkerId and AdhocTaskAssignment.WorkerId are both
         // named for the worker but hold an SDK Site.Id — the same value
         // DeviceToken.SdkSiteId holds (see Core.cs, which looks a
@@ -339,7 +357,7 @@ public class AdhocReminderJob : IJob
             var title = string.IsNullOrWhiteSpace(task.Title) ? "Opgave" : task.Title;
             // Due evaluation guarantees the corresponding date is non-null.
             var body = isDeadlineReminder
-                ? $"Påmindelse: Opgaven har deadline {task.Deadline!.Value:dd-MM-yyyy}"
+                ? $"Påmindelse: Opgaven har deadline {deadlineDate!.Value:dd-MM-yyyy}"
                 : $"Påmindelse: Opgaven er synlig fra {task.VisibleFrom!.Value:dd-MM-yyyy}";
 
             var messages = tokens.Select(deviceToken => new Message
@@ -471,16 +489,16 @@ public class AdhocReminderJob : IJob
             return;
         }
 
+        // A direct column update: a reminder is not an edit, so no Version row and no UpdatedAt bump.
+        var taskRow = db.AdhocTasks.Where(x => x.Id == task.Id);
         if (isDeadlineReminder)
         {
-            task.LastDeadlineReminderSentAt = now;
+            await taskRow.ExecuteUpdateAsync(s => s.SetProperty(x => x.LastDeadlineReminderSentAt, now));
         }
         else
         {
-            task.LastVisibleReminderSentAt = now;
+            await taskRow.ExecuteUpdateAsync(s => s.SetProperty(x => x.LastVisibleReminderSentAt, now));
         }
-
-        await task.Update(db);
 
         if (deliveredCount > 0)
         {
