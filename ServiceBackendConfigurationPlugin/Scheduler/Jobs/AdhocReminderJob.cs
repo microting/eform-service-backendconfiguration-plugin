@@ -181,8 +181,7 @@ public class AdhocReminderJob : IJob
         var zone = await AdhocTimeZone.ResolveAsync(db);
         var now = TimeZoneInfo.ConvertTimeFromUtc(_time.GetUtcNow().UtcDateTime, zone);
 
-        // Status decides (spec §8, p1-s0-03). The booleans stay as a guard for a row an old build
-        // completed or archived without moving Status, until the Status re-sync has run on the tenant.
+        // Status decides; Completed/Archived stay as a guard for rows old builds changed without moving Status.
         var candidates = await db.AdhocTasks
             .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
             .Where(x => x.Status == AdhocTaskStatus.New || x.Status == AdhocTaskStatus.InProgress)

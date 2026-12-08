@@ -74,7 +74,8 @@ public static class AdhocReminderEvaluator
     ///
     /// <paramref name="deadlineDate"/> is the tenant-local deadline date the
     /// caller resolved (<c>DeadlineDate</c>, else the legacy <c>Deadline</c>
-    /// read in the tenant zone); <c>task.Deadline</c> is not read here.
+    /// read in the tenant zone). <c>task.Deadline</c> is read only for the
+    /// legacy-marker guard on one-shot reminders (see <see cref="LegacyMarkerFloor"/>).
     /// </summary>
     public static DateTime? DueDeadlineReminderInstant(AdhocTaskEntity task, DateOnly? deadlineDate, DateTime now)
     {
@@ -95,7 +96,9 @@ public static class AdhocReminderEvaluator
             // Fire once. The instant is fixed at the deadline date, so a
             // missed hour (or a whole missed day) still catches up until the
             // marker is written.
-            return IsMarkerStale(task.LastDeadlineReminderSentAt, firstInstant) ? firstInstant : null;
+            return IsMarkerStale(task.LastDeadlineReminderSentAt, LegacyMarkerFloor(task, firstInstant))
+                ? firstInstant
+                : null;
         }
 
         // Weekday repeat ("hverdage"): the deadline-day fire itself is NOT
@@ -154,6 +157,30 @@ public static class AdhocReminderEvaluator
         }
 
         return isDeadlineReminder && deadlineReminderRepeat == 1;
+    }
+
+    /// <summary>
+    /// The earliest instant a one-shot deadline marker may hold and still count as "sent".
+    ///
+    /// Before the tenant-zone change the job read the deadline date as
+    /// <c>Deadline.Value.Date</c>. For an app-written deadline (tenant-local
+    /// midnight stored as UTC, e.g. 23:00Z / 22:00Z for Copenhagen) that is the
+    /// day BEFORE the date <c>AdhocDeadline.FromLegacy</c> now gives, so the
+    /// marker the old code wrote sits before the new instant. Without this
+    /// guard the unlimited catch-up would resend every such reminder on
+    /// rollout, however old the deadline. Only rows without
+    /// <c>DeadlineDate</c> were evaluated by the old code, so the guard only
+    /// applies to them.
+    /// </summary>
+    private static DateTime LegacyMarkerFloor(AdhocTaskEntity task, DateTime instant)
+    {
+        if (task.DeadlineDate != null || task.Deadline == null)
+        {
+            return instant;
+        }
+
+        var oldInstant = task.Deadline.Value.Date.AddMinutes(task.DeadlineReminderTimeMinutes);
+        return oldInstant < instant ? oldInstant : instant;
     }
 
     private static bool IsMarkerStale(DateTime? lastSentAt, DateTime dueInstant)

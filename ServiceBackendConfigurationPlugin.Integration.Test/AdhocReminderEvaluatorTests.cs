@@ -320,6 +320,27 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
         }
 
         [Test]
+        public void OneShot_LegacyMarkerGuard_OnlyWithoutDeadlineDate()
+        {
+            // Old code: deadline date = Deadline.Date (Thursday, the UTC date), marker written Thursday 08:05.
+            var thursday = Friday.AddDays(-1);
+            var legacyOnly = DeadlineReminderTask(thursday.AddHours(23), lastSentAt: thursday.AddHours(8).AddMinutes(5));
+            var withDate = DeadlineReminderTask(thursday.AddHours(23), lastSentAt: thursday.AddHours(8).AddMinutes(5));
+            withDate.DeadlineDate = DateOnly.FromDateTime(Friday);
+            var friday = DateOnly.FromDateTime(Friday);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(
+                    AdhocReminderEvaluator.DueDeadlineReminderInstant(legacyOnly, friday, Friday.AddHours(9)),
+                    Is.Null, "the old code's marker counts as sent");
+                Assert.That(
+                    AdhocReminderEvaluator.DueDeadlineReminderInstant(withDate, friday, Friday.AddHours(9)),
+                    Is.EqualTo(Friday.AddHours(8)), "a row with DeadlineDate was never evaluated by the old code");
+            });
+        }
+
+        [Test]
         public void DeadlineDateParameter_DrivesTheInstant()
         {
             // The job passes the tenant-local deadline date (DeadlineDate, or the legacy Deadline read in the

@@ -596,6 +596,80 @@ public class AdhocReminderJobTests
         Assert.That(_sender.Sent.Single().Notification.Body, Is.EqualTo("Påmindelse: Opgaven har deadline 09-12-2026"));
     }
 
+    // ---------------------------------------------------------------- rollout: markers written by the old code
+
+    /// <summary>
+    /// The old code read an app-written deadline (Copenhagen midnight as UTC) as its UTC date, the day before,
+    /// and wrote the marker then. The tenant-local date is a day later, but that one-shot reminder was sent.
+    /// </summary>
+    [Test]
+    public async Task OneShotSentByTheOldCodeOnTheUtcDate_IsNotResent()
+    {
+        var task = await AssignedTaskWithTokenAsync(x =>
+        {
+            x.Deadline = new DateTime(2026, 12, 8, 23, 0, 0); // Copenhagen midnight of 2026-12-09
+            x.DeadlineReminder = true;
+            x.LastDeadlineReminderSentAt = new DateTime(2026, 12, 8, 8, 5, 0); // old code: 08:00 on 2026-12-08
+        });
+
+        await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
+        await RunAtAsync(new DateTime(2026, 12, 10, 8, 0, 0));
+        await RunAtAsync(new DateTime(2027, 3, 1, 8, 0, 0));
+
+        Assert.That(_sender.Sent, Is.Empty);
+        Assert.That((await ReloadAsync(task.Id)).LastDeadlineReminderSentAt,
+            Is.EqualTo(new DateTime(2026, 12, 8, 8, 5, 0)), "the old marker is left as it was");
+    }
+
+    [Test]
+    public async Task OneShotWithAUtcLegacyDeadline_NeverReminded_FiresOnceAt0800OnTheTenantDate()
+    {
+        await AssignedTaskWithTokenAsync(x =>
+        {
+            x.Deadline = new DateTime(2026, 12, 8, 23, 0, 0); // Copenhagen midnight of 2026-12-09
+            x.DeadlineReminder = true;
+        });
+
+        await RunAtUtcAsync(new DateTimeOffset(2026, 12, 9, 6, 59, 0, TimeSpan.Zero)); // 07:59 Copenhagen
+        Assert.That(_sender.Sent, Is.Empty);
+
+        await RunAtUtcAsync(new DateTimeOffset(2026, 12, 9, 7, 0, 0, TimeSpan.Zero)); // 08:00 Copenhagen
+        await RunAtUtcAsync(new DateTimeOffset(2026, 12, 9, 8, 0, 0, TimeSpan.Zero));
+        await RunAtUtcAsync(new DateTimeOffset(2026, 12, 10, 7, 0, 0, TimeSpan.Zero));
+        Assert.That(_sender.Sent.Select(x => x.Notification.Body),
+            Is.EqualTo(new[] { "Påmindelse: Opgaven har deadline 09-12-2026" }));
+    }
+
+    [Test]
+    public async Task SummerTime_UtcLegacyDeadline_OldMarkerHolds_NewTaskFiresAt0800Copenhagen()
+    {
+        // 2027-06-15 00:00 in Copenhagen (UTC+2) is 2027-06-14 22:00Z.
+        var sentByOldCode = await TaskAsync(x =>
+        {
+            x.Deadline = new DateTime(2027, 6, 14, 22, 0, 0);
+            x.DeadlineReminder = true;
+            x.LastDeadlineReminderSentAt = new DateTime(2027, 6, 14, 8, 0, 0);
+        });
+        var neverReminded = await TaskAsync(x =>
+        {
+            x.Deadline = new DateTime(2027, 6, 14, 22, 0, 0);
+            x.DeadlineReminder = true;
+        });
+        await AssignAsync(sentByOldCode, AssignedSite);
+        await AssignAsync(neverReminded, AssignedSite);
+        await TokenAsync(AssignedSite, "phone-1");
+
+        await RunAtUtcAsync(new DateTimeOffset(2027, 6, 15, 5, 59, 0, TimeSpan.Zero)); // 07:59 Copenhagen
+        Assert.That(_sender.Sent, Is.Empty);
+
+        await RunAtUtcAsync(new DateTimeOffset(2027, 6, 15, 6, 0, 0, TimeSpan.Zero)); // 08:00 Copenhagen
+        await RunAtUtcAsync(new DateTimeOffset(2027, 6, 16, 6, 0, 0, TimeSpan.Zero));
+        Assert.That(_sender.Sent.Select(x => x.Data["taskId"]), Is.EqualTo(new[] { neverReminded.Id.ToString() }));
+        Assert.That(_sender.Sent.Single().Notification.Body, Is.EqualTo("Påmindelse: Opgaven har deadline 15-06-2027"));
+        Assert.That((await ReloadAsync(neverReminded.Id)).LastDeadlineReminderSentAt,
+            Is.EqualTo(new DateTime(2027, 6, 15, 8, 0, 0)));
+    }
+
     // ---------------------------------------------------------------- wiring
 
     /// <summary>Core.cs resolves the job from Windsor on every hourly tick; the seam must resolve the same way
