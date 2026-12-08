@@ -34,7 +34,7 @@ using NUnit.Framework;
 [SetUpFixture]
 public class AdhocReminderJobDatabase
 {
-    public const string Db = "adhoc-reminder-job-backend-configuration";
+    private const string Db = "adhoc-reminder-job-backend-configuration";
 
     private const int CommandTimeoutSeconds = 600;
 

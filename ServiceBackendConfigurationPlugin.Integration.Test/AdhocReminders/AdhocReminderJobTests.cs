@@ -52,8 +52,10 @@ public class AdhocReminderJobTests
     private const int AssignedSite = 101;
     private const int OtherSite = 202;
 
-    // Built, not literal: the job only checks that the value is non-empty.
-    private static readonly string ServiceAccountJson = "{\"type\":\"service_account\",\"project_id\":\"" + "adhoc-test" + "\"}";
+    private const string ProjectId = "adhoc-test";
+
+    // Not a real key: the fake sender never parses it and the job only checks that it is non-empty.
+    private static readonly string ServiceAccountJson = $"{{\"type\":\"service_account\",\"project_id\":\"{ProjectId}\"}}";
 
     private static readonly BackendConfigurationDbContextHelper DbHelper = new(AdhocReminderJobDatabase.ConnectionString);
 
@@ -94,15 +96,13 @@ public class AdhocReminderJobTests
     [Test]
     public async Task VisibleFromReminder_FiresOnceAtItsTime_WithTheAdhocMessageShape()
     {
-        var task = await TaskAsync(x =>
+        var task = await AssignedTaskWithTokenAsync(x =>
         {
             x.Title = "Rens foderautomat";
             x.VisibleFrom = new DateTime(2026, 12, 9);
             x.VisibleReminder = true;
             x.VisibleReminderTimeMinutes = 8 * 60;
         });
-        await AssignAsync(task, AssignedSite);
-        await TokenAsync(AssignedSite, "phone-1");
 
         await RunAtAsync(new DateTime(2026, 12, 9, 7, 59, 0));
         Assert.That(_sender.Sent, Is.Empty, "before the reminder time nothing is due");
@@ -134,14 +134,11 @@ public class AdhocReminderJobTests
     [Test]
     public async Task EmptyTitle_IsSentAsOpgave()
     {
-        var task = await TaskAsync(x =>
+        await AssignedTaskWithTokenAsync(x =>
         {
+            MakeDueVisible(x);
             x.Title = "";
-            x.VisibleFrom = new DateTime(2026, 12, 9);
-            x.VisibleReminder = true;
         });
-        await AssignAsync(task, AssignedSite);
-        await TokenAsync(AssignedSite, "phone-1");
 
         await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
 
@@ -153,15 +150,13 @@ public class AdhocReminderJobTests
     [Test]
     public async Task DeadlineReminder_FiresOnce_IncludingALateCatchUp()
     {
-        var task = await TaskAsync(x =>
+        var task = await AssignedTaskWithTokenAsync(x =>
         {
             x.Title = "Bestil foder";
             x.Deadline = new DateTime(2026, 12, 9);
             x.DeadlineReminder = true;
             x.DeadlineReminderTimeMinutes = 10 * 60;
         });
-        await AssignAsync(task, AssignedSite);
-        await TokenAsync(AssignedSite, "phone-1");
 
         // The service was down on the deadline day: the fixed instant still catches up the next day.
         await RunAtAsync(new DateTime(2026, 12, 10, 7, 0, 0));
@@ -180,15 +175,13 @@ public class AdhocReminderJobTests
     [Test]
     public async Task VisibleAndDeadlineReminderDueInOneTick_SendTwoMessages_AndWriteBothMarkers()
     {
-        var task = await TaskAsync(x =>
+        var task = await AssignedTaskWithTokenAsync(x =>
         {
             x.VisibleFrom = new DateTime(2026, 12, 9);
             x.VisibleReminder = true;
             x.Deadline = new DateTime(2026, 12, 9);
             x.DeadlineReminder = true;
         });
-        await AssignAsync(task, AssignedSite);
-        await TokenAsync(AssignedSite, "phone-1");
 
         await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
 
@@ -207,15 +200,13 @@ public class AdhocReminderJobTests
     [Test]
     public async Task WeekdayRepeat_FiresOnTheDeadlineAndEveryWeekdayAfter_NotOnTheWeekend()
     {
-        var task = await TaskAsync(x =>
+        var task = await AssignedTaskWithTokenAsync(x =>
         {
             x.Deadline = new DateTime(2026, 12, 11); // Friday
             x.DeadlineReminder = true;
             x.DeadlineReminderRepeat = 1;
             x.DeadlineReminderTimeMinutes = 8 * 60;
         });
-        await AssignAsync(task, AssignedSite);
-        await TokenAsync(AssignedSite, "phone-1");
 
         var expected = 0;
         async Task TickAsync(DateTime at, bool fires)
@@ -277,13 +268,11 @@ public class AdhocReminderJobTests
     [Test]
     public async Task Marker_StopsAResendOnTheNextRun_ButATransientFailureRetries()
     {
-        var task = await TaskAsync(x =>
+        var task = await AssignedTaskWithTokenAsync(x =>
         {
             x.Deadline = new DateTime(2026, 12, 9);
             x.DeadlineReminder = true;
         });
-        await AssignAsync(task, AssignedSite);
-        await TokenAsync(AssignedSite, "phone-1");
 
         _sender.Outcome = _ => new AdhocSendOutcome(false, MessagingErrorCode.Unavailable);
         await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
@@ -304,13 +293,11 @@ public class AdhocReminderJobTests
     [Test]
     public async Task MarkerAlreadyWritten_BeforeTheFirstRun_SendsNothing()
     {
-        await AssignAsync(await TaskAsync(x =>
+        await AssignedTaskWithTokenAsync(x =>
         {
-            x.VisibleFrom = new DateTime(2026, 12, 9);
-            x.VisibleReminder = true;
+            MakeDueVisible(x);
             x.LastVisibleReminderSentAt = new DateTime(2026, 12, 9, 8, 0, 0);
-        }), AssignedSite);
-        await TokenAsync(AssignedSite, "phone-1");
+        });
 
         await RunAtAsync(new DateTime(2026, 12, 9, 12, 0, 0));
 
@@ -406,19 +393,14 @@ public class AdhocReminderJobTests
     [TestCase("not-a-bool")]
     public async Task FeatureFlagOff_SendsNothing_AndWritesNoMarker(string flag)
     {
-        await using (var db = DbHelper.GetDbContext())
-        {
-            await db.PluginConfigurationValues.Where(x => x.Name == AdhocReminderJob.FeatureFlagKey).ExecuteDeleteAsync();
-        }
+        await RemoveSettingAsync(AdhocReminderJob.FeatureFlagKey);
 
         if (flag != null)
         {
             await SetSettingAsync(AdhocReminderJob.FeatureFlagKey, flag);
         }
 
-        var task = await DueTaskAsync(_ => { });
-        await AssignAsync(task, AssignedSite);
-        await TokenAsync(AssignedSite, "phone-1");
+        var task = await AssignedTaskWithTokenAsync(MakeDueVisible);
 
         await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
 
@@ -430,14 +412,9 @@ public class AdhocReminderJobTests
     [Test]
     public async Task MissingCredential_SendsNothing_AndWritesNoMarker()
     {
-        await using (var db = DbHelper.GetDbContext())
-        {
-            await db.PluginConfigurationValues.Where(x => x.Name == AdhocReminderJob.ServiceAccountJsonKey).ExecuteDeleteAsync();
-        }
+        await RemoveSettingAsync(AdhocReminderJob.ServiceAccountJsonKey);
 
-        var task = await DueTaskAsync(_ => { });
-        await AssignAsync(task, AssignedSite);
-        await TokenAsync(AssignedSite, "phone-1");
+        var task = await AssignedTaskWithTokenAsync(MakeDueVisible);
 
         await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
 
@@ -459,21 +436,17 @@ public class AdhocReminderJobTests
     public async Task CurrentBehaviour_ReminderTimeIsServerLocalWallClock_NotUtc_MarkerStoredAsLocal()
     {
         _clock = new AdhocTestClock(TimeZoneInfo.FindSystemTimeZoneById("Europe/Copenhagen"));
-        var task = await TaskAsync(x =>
+        var task = await AssignedTaskWithTokenAsync(x =>
         {
             x.Deadline = new DateTime(2026, 12, 9);
             x.DeadlineReminder = true;
             x.DeadlineReminderTimeMinutes = 8 * 60;
         });
-        await AssignAsync(task, AssignedSite);
-        await TokenAsync(AssignedSite, "phone-1");
 
-        _clock.UtcNow = new DateTimeOffset(2026, 12, 9, 6, 59, 0, TimeSpan.Zero); // 07:59 in Copenhagen
-        await NewJob().ExecuteInner();
+        await RunAtUtcAsync(new DateTimeOffset(2026, 12, 9, 6, 59, 0, TimeSpan.Zero)); // 07:59 in Copenhagen
         Assert.That(_sender.Sent, Is.Empty);
 
-        _clock.UtcNow = new DateTimeOffset(2026, 12, 9, 7, 0, 0, TimeSpan.Zero); // 08:00 in Copenhagen
-        await NewJob().ExecuteInner();
+        await RunAtUtcAsync(new DateTimeOffset(2026, 12, 9, 7, 0, 0, TimeSpan.Zero)); // 08:00 in Copenhagen
         Assert.That(_sender.Sent, Has.Count.EqualTo(1));
         Assert.That((await ReloadAsync(task.Id)).LastDeadlineReminderSentAt,
             Is.EqualTo(new DateTime(2026, 12, 9, 8, 0, 0)), "the marker holds the local wall clock, not 07:00 UTC");
@@ -502,12 +475,18 @@ public class AdhocReminderJobTests
 
     // ---------------------------------------------------------------- helpers
 
-    private AdhocReminderJob NewJob() => new(DbHelper, _sender, _clock);
-
+    /// <summary>One hourly tick at this wall-clock time in the clock's local zone.</summary>
     private Task RunAtAsync(DateTime localNow)
     {
         _clock.LocalNow = localNow;
-        return NewJob().ExecuteInner();
+        return new AdhocReminderJob(DbHelper, _sender, _clock).ExecuteInner();
+    }
+
+    /// <summary>One hourly tick at this UTC instant.</summary>
+    private Task RunAtUtcAsync(DateTimeOffset utcNow)
+    {
+        _clock.UtcNow = utcNow;
+        return new AdhocReminderJob(DbHelper, _sender, _clock).ExecuteInner();
     }
 
     private static async Task SetSettingAsync(string name, string value)
@@ -515,6 +494,12 @@ public class AdhocReminderJobTests
         await using var db = DbHelper.GetDbContext();
         db.PluginConfigurationValues.Add(new PluginConfigurationValue { Name = name, Value = value });
         await db.SaveChangesAsync();
+    }
+
+    private static async Task RemoveSettingAsync(string name)
+    {
+        await using var db = DbHelper.GetDbContext();
+        await db.PluginConfigurationValues.Where(x => x.Name == name).ExecuteDeleteAsync();
     }
 
     private async Task<AdhocTaskEntity> TaskAsync(Action<AdhocTaskEntity> configure)
@@ -526,13 +511,28 @@ public class AdhocReminderJobTests
         return task;
     }
 
-    /// <summary>A visible-from reminder due at 2026-12-09 08:00.</summary>
+    /// <summary>Makes a visible-from reminder due at 2026-12-09 08:00 (the default reminder time).</summary>
+    private static void MakeDueVisible(AdhocTaskEntity task)
+    {
+        task.VisibleFrom = new DateTime(2026, 12, 9);
+        task.VisibleReminder = true;
+    }
+
+    /// <summary>A visible-from reminder due at 2026-12-09 08:00, with <paramref name="configure"/> applied after.</summary>
     private Task<AdhocTaskEntity> DueTaskAsync(Action<AdhocTaskEntity> configure) => TaskAsync(x =>
     {
-        x.VisibleFrom = new DateTime(2026, 12, 9);
-        x.VisibleReminder = true;
+        MakeDueVisible(x);
         configure(x);
     });
+
+    /// <summary>A task assigned to <see cref="AssignedSite"/>, which has one live adhoc token "phone-1".</summary>
+    private async Task<AdhocTaskEntity> AssignedTaskWithTokenAsync(Action<AdhocTaskEntity> configure)
+    {
+        var task = await TaskAsync(configure);
+        await AssignAsync(task, AssignedSite);
+        await TokenAsync(AssignedSite, "phone-1");
+        return task;
+    }
 
     private static async Task<AdhocTaskAssignment> AssignAsync(AdhocTaskEntity task, int sdkSiteId)
     {

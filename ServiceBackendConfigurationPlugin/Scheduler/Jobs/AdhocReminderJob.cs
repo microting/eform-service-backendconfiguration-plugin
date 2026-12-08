@@ -80,10 +80,10 @@ namespace ServiceBackendConfigurationPlugin.Scheduler.Jobs;
 /// </summary>
 public class AdhocReminderJob : IJob
 {
-    public const string FeatureFlagKey =
+    internal const string FeatureFlagKey =
         "BackendConfigurationSettings:AdhocReminderPushEnabled";
 
-    public const string ServiceAccountJsonKey =
+    internal const string ServiceAccountJsonKey =
         "BackendConfigurationSettings:AdhocFirebaseServiceAccountJson";
 
     // Must match the Android notification channel the mobile app creates.
