@@ -28,6 +28,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using FirebaseAdmin.Messaging;
+using Microting.EformBackendConfigurationBase.Infrastructure.Data;
 using ServiceBackendConfigurationPlugin.Infrastructure.Helpers;
 
 /// <summary>Records every message the job hands to FCM; answers with <see cref="Outcome"/> (default: accepted).</summary>
@@ -70,4 +71,24 @@ public sealed class AdhocTestClock(TimeZoneInfo localZone = null) : TimeProvider
     public override DateTimeOffset GetUtcNow() => UtcNow;
 
     public override TimeZoneInfo LocalTimeZone => _localZone;
+}
+
+/// <summary>
+/// Group membership by table (tag id → site ids), with no SDK database behind it. Like the real lookup, only members
+/// with a live PropertyWorkers row on the property are returned.
+/// </summary>
+public sealed class FakeAdhocGroupMembers : IAdhocGroupMembers
+{
+    public Dictionary<int, int[]> MembersByTag { get; } = [];
+
+    public async Task<HashSet<int>> LiveMemberSiteIdsOnPropertyAsync(IReadOnlyCollection<int> tagIds,
+        int propertyId, BackendConfigurationPnDbContext db)
+    {
+        var onProperty = db.PropertyWorkers
+            .Where(pw => pw.PropertyId == propertyId && pw.WorkflowState != "removed")
+            .Select(pw => pw.WorkerId)
+            .ToHashSet();
+        await Task.CompletedTask;
+        return tagIds.SelectMany(id => MembersByTag.GetValueOrDefault(id, [])).Where(onProperty.Contains).ToHashSet();
+    }
 }

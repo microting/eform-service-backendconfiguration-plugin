@@ -64,6 +64,7 @@ public class AdhocReminderJobTests
     private static readonly BackendConfigurationDbContextHelper DbHelper = new(AdhocReminderJobDatabase.ConnectionString);
 
     private FakeAdhocReminderSender _sender;
+    private FakeAdhocGroupMembers _groups;
     private AdhocTestClock _clock;
     private int _propertyId;
 
@@ -71,11 +72,14 @@ public class AdhocReminderJobTests
     public async Task ResetAsync()
     {
         _sender = new FakeAdhocReminderSender();
+        _groups = new FakeAdhocGroupMembers();
         // The tenant zone defaults to Copenhagen; a server in UTC (the clock's local zone) must not matter.
         _clock = new AdhocTestClock(Copenhagen);
 
         // Test data only, in a private test database.
         await using var db = DbHelper.GetDbContext();
+        await db.AdhocTaskGroupAssignmentVersions.ExecuteDeleteAsync();
+        await db.AdhocTaskGroupAssignments.ExecuteDeleteAsync();
         await db.AdhocTaskAssignmentVersions.ExecuteDeleteAsync();
         await db.AdhocTaskAssignments.ExecuteDeleteAsync();
         await db.AdhocTaskVersions.ExecuteDeleteAsync();
@@ -87,12 +91,15 @@ public class AdhocReminderJobTests
         await db.PluginConfigurationValues
             .Where(x => x.Name == AdhocReminderJob.FeatureFlagKey
                         || x.Name == AdhocReminderJob.ServiceAccountJsonKey
-                        || x.Name == AdhocTimeZone.SettingName)
+                        || x.Name == AdhocTimeZone.SettingName
+                        || x.Name == AdhocReminderJob.AccessEnforcedKey)
             .ExecuteDeleteAsync();
 
         var property = new Property { Name = "Example Farm A/S", Address = "Eksempelvej 1" };
         await property.Create(db);
         _propertyId = property.Id;
+        // Recipients are kept to the property's workers (J6): the assigned site works there.
+        await PropertyWorkerAsync(AssignedSite);
 
         await SetSettingAsync(AdhocReminderJob.FeatureFlagKey, "true");
         await SetSettingAsync(AdhocReminderJob.ServiceAccountJsonKey, ServiceAccountJson);
@@ -381,7 +388,6 @@ public class AdhocReminderJobTests
     {
         var task = await DueTaskAsync(x => x.ExecutionRule = 1);
         await AssignAsync(task, OtherSite);
-        await PropertyWorkerAsync(AssignedSite);
         await PropertyWorkerAsync(303, removed: true);
 
         await TokenAsync(AssignedSite, "worker-phone");
@@ -391,6 +397,64 @@ public class AdhocReminderJobTests
         await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
 
         Assert.That(_sender.SentTokens(), Is.EqualTo(new[] { "worker-phone" }));
+    }
+
+    [Test]
+    public async Task GroupAssignedTask_RemindsTheGroupMembers()
+    {
+        const int team = 77;
+        var task = await DueTaskAsync(_ => { });
+        await PropertyWorkerAsync(OtherSite);
+        _groups.MembersByTag[team] = [OtherSite, 404];
+        await using (var db = DbHelper.GetDbContext())
+        {
+            await new AdhocTaskGroupAssignment { AdhocTaskId = task.Id, WorkerTagId = team }.Create(db);
+        }
+
+        await TokenAsync(OtherSite, "member-phone");
+        await TokenAsync(404, "member-elsewhere-phone");
+
+        await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
+
+        Assert.That(_sender.SentTokens(), Is.EqualTo(new[] { "member-phone" }),
+            "only the group's members on the task's property");
+    }
+
+    [Test]
+    public async Task EnforcedOn_SkipsTaskManagementDisabledWorkers_EnforcedOff_DoesNot()
+    {
+        var task = await DueTaskAsync(x => x.ExecutionRule = 1);
+        await PropertyWorkerAsync(OtherSite, taskManagementEnabled: false);
+        await TokenAsync(AssignedSite, "enabled-phone");
+        await TokenAsync(OtherSite, "disabled-phone");
+
+        await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
+        Assert.That(_sender.SentTokens(), Is.EquivalentTo(new[] { "enabled-phone", "disabled-phone" }),
+            "enforcement off: today's behaviour");
+
+        _sender.Sent.Clear();
+        await SetSettingAsync(AdhocReminderJob.AccessEnforcedKey, "true");
+        await using (var db = DbHelper.GetDbContext())
+        {
+            await db.AdhocTasks.Where(x => x.Id == task.Id)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.LastVisibleReminderSentAt, (DateTime?)null));
+        }
+
+        await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
+        Assert.That(_sender.SentTokens(), Is.EqualTo(new[] { "enabled-phone" }));
+    }
+
+    [Test]
+    public async Task ExplicitSiteNoLongerOnProperty_IsNotReminded()
+    {
+        var task = await DueTaskAsync(_ => { });
+        await AssignAsync(task, OtherSite);
+        await PropertyWorkerAsync(OtherSite, removed: true);
+        await TokenAsync(OtherSite, "gone-phone");
+
+        await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
+
+        Assert.That(_sender.Sent, Is.Empty);
     }
 
     // ---------------------------------------------------------------- gates
@@ -682,6 +746,7 @@ public class AdhocReminderJobTests
             Component.For<BackendConfigurationDbContextHelper>().Instance(new BackendConfigurationDbContextHelper("Server=unused")),
             Component.For<ChemicalDbContextHelper>().Instance(new ChemicalDbContextHelper("Server=unused")),
             Component.For<IAdhocReminderSender>().ImplementedBy<FirebaseAdhocReminderSender>(),
+            Component.For<IAdhocGroupMembers>().Instance(new FakeAdhocGroupMembers()),
             Component.For<AdhocReminderJob>());
         container.Install(new ChemicalJobsInstaller(
             () => throw new InvalidOperationException("not opened while resolving"),
@@ -697,14 +762,14 @@ public class AdhocReminderJobTests
     private Task RunAtAsync(DateTime localNow)
     {
         _clock.LocalNow = localNow;
-        return new AdhocReminderJob(DbHelper, _sender, _clock).ExecuteInner();
+        return new AdhocReminderJob(DbHelper, _sender, _clock, _groups).ExecuteInner();
     }
 
     /// <summary>One hourly tick at this UTC instant.</summary>
     private Task RunAtUtcAsync(DateTimeOffset utcNow)
     {
         _clock.UtcNow = utcNow;
-        return new AdhocReminderJob(DbHelper, _sender, _clock).ExecuteInner();
+        return new AdhocReminderJob(DbHelper, _sender, _clock, _groups).ExecuteInner();
     }
 
     private static async Task SetSettingAsync(string name, string value)
@@ -760,10 +825,13 @@ public class AdhocReminderJobTests
         return assignment;
     }
 
-    private async Task PropertyWorkerAsync(int sdkSiteId, bool removed = false)
+    private async Task PropertyWorkerAsync(int sdkSiteId, bool removed = false, bool? taskManagementEnabled = null)
     {
         await using var db = DbHelper.GetDbContext();
-        var worker = new PropertyWorker { PropertyId = _propertyId, WorkerId = sdkSiteId };
+        var worker = new PropertyWorker
+        {
+            PropertyId = _propertyId, WorkerId = sdkSiteId, TaskManagementEnabled = taskManagementEnabled
+        };
         await worker.Create(db);
         if (removed)
         {

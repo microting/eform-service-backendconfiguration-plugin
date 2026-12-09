@@ -57,11 +57,13 @@ namespace ServiceBackendConfigurationPlugin.Scheduler.Jobs;
 /// <c>BackendConfigurationSettings:AdhocTimeZone</c> (base
 /// <c>AdhocTimeZone</c>, fallback Europe/Copenhagen), never the server's own
 /// zone. Only tasks in Status New or InProgress are reminded — not "fordel"
-/// (ToDistribute), Done or Archived. Recipients are the SDK Site ids on the task's
-/// non-removed <c>AdhocTaskAssignments</c>, widened to all non-removed
-/// <c>PropertyWorkers</c> of the task's property when
-/// <c>ExecutionRule == 1</c> (everyone). Both of those columns are called
-/// <c>WorkerId</c> but hold an SDK <c>Site.Id</c>. FCM tokens come from
+/// (ToDistribute), Done or Archived. Recipients are the task's effective
+/// recipients (<see cref="RecipientSiteIdsAsync"/>): its non-removed
+/// <c>AdhocTaskAssignments</c> and the live members of its groups, or all
+/// <c>PropertyWorkers</c> of the property when <c>ExecutionRule == 1</c>
+/// (everyone), kept to the property's live workers (and, with access
+/// enforced, those with TaskManagementEnabled). The WorkerId columns hold an
+/// SDK <c>Site.Id</c>. FCM tokens come from
 /// <c>DeviceTokens</c> (AppId == <see cref="AdhocAppId"/>, WorkflowState ==
 /// Created) matched on <c>SdkSiteId</c> — see
 /// <see cref="SelectRecipientTokens"/>.
@@ -135,9 +137,13 @@ public class AdhocReminderJob : IJob
     // appears so a later removal logs again.
     private static bool _missingCredentialsLogged;
 
+    /// <summary>§7.4: TaskManagementEnabled = false keeps a worker out of the recipients while this is on.</summary>
+    internal const string AccessEnforcedKey = "BackendConfigurationSettings:AdhocAccessEnforced";
+
     private readonly BackendConfigurationDbContextHelper _dbContextHelper;
     private readonly IAdhocReminderSender _sender;
     private readonly TimeProvider _time;
+    private readonly IAdhocGroupMembers _groups;
 
     /// <summary>
     /// <paramref name="time"/> is read as <see cref="TimeProvider.GetUtcNow"/> and converted into the
@@ -145,11 +151,13 @@ public class AdhocReminderJob : IJob
     /// (registered by ChemicalJobsInstaller). Tests pass a fixed clock and a fake sender.
     /// </summary>
     public AdhocReminderJob(
-        BackendConfigurationDbContextHelper dbContextHelper, IAdhocReminderSender sender, TimeProvider time)
+        BackendConfigurationDbContextHelper dbContextHelper, IAdhocReminderSender sender, TimeProvider time,
+        IAdhocGroupMembers groups)
     {
         _dbContextHelper = dbContextHelper;
         _sender = sender;
         _time = time;
+        _groups = groups;
     }
 
     public async Task Execute()
@@ -323,27 +331,7 @@ public class AdhocReminderJob : IJob
         // PropertyWorker up as sdkDbContext.Sites.Single(x => x.Id ==
         // propertyWorker.WorkerId)). Naming the local for the value it
         // carries, not the column it came from, keeps the join below honest.
-        List<int> sdkSiteIds;
-        if (task.ExecutionRule == 1)
-        {
-            // 1 = everyone: all workers of the task's property.
-            sdkSiteIds = await db.PropertyWorkers
-                .Where(x => x.PropertyId == task.PropertyId)
-                .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
-                .Select(x => x.WorkerId)
-                .Distinct()
-                .ToListAsync();
-        }
-        else
-        {
-            sdkSiteIds = await db.AdhocTaskAssignments
-                .Where(x => x.AdhocTaskId == task.Id)
-                .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
-                .Select(x => x.WorkerId)
-                .Distinct()
-                .ToListAsync();
-        }
-
+        var sdkSiteIds = await RecipientSiteIdsAsync(db, task);
         var tokens = sdkSiteIds.Count == 0
             ? new List<DeviceToken>()
             : await SelectRecipientTokens(db.DeviceTokens, sdkSiteIds).ToListAsync();
@@ -513,6 +501,49 @@ public class AdhocReminderJob : IJob
                 $"warn: AdhocReminderJob - 0 recipients for weekday-repeat deadline reminder " +
                 $"on task {task.Id}; today's slot marked done, next attempt next weekday");
         }
+    }
+
+    /// <summary>
+    /// The task's effective recipients (spec §13.3, decision J6) - the plugin's EffectiveRecipientsAsync: explicit
+    /// sites ∪ live group members on the property ∪ every property worker when ExecutionRule is everyone (1), all
+    /// intersected with the live PropertyWorkers of the property, which skip TaskManagementEnabled = false while
+    /// AdhocAccessEnforced is on.
+    /// </summary>
+    internal async Task<List<int>> RecipientSiteIdsAsync(BackendConfigurationPnDbContext db, AdhocTaskEntity task)
+    {
+        var enforcedValue = (await db.PluginConfigurationValues.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Name == AccessEnforcedKey))?.Value;
+        var enforced = bool.TryParse(enforcedValue?.Trim(), out var on) && on;
+
+        var propertyWorkers = (await db.PropertyWorkers.AsNoTracking()
+                .LiveOnProperty(task.PropertyId, enforced)
+                .Select(x => x.WorkerId)
+                .ToListAsync())
+            .ToHashSet();
+        if (task.ExecutionRule == 1)
+        {
+            return propertyWorkers.ToList();
+        }
+
+        var recipients = (await db.AdhocTaskAssignments.AsNoTracking()
+                .Where(x => x.AdhocTaskId == task.Id)
+                .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
+                .Select(x => x.WorkerId)
+                .ToListAsync())
+            .ToHashSet();
+        var groupIds = await db.AdhocTaskGroupAssignments.AsNoTracking()
+            .Where(x => x.AdhocTaskId == task.Id)
+            .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
+            .Select(x => x.WorkerTagId)
+            .Distinct()
+            .ToListAsync();
+        if (groupIds.Count > 0)
+        {
+            recipients.UnionWith(await _groups.LiveMemberSiteIdsOnPropertyAsync(groupIds, task.PropertyId, db));
+        }
+
+        recipients.IntersectWith(propertyWorkers);
+        return recipients.ToList();
     }
 
     /// <summary>
