@@ -32,6 +32,8 @@ using FirebaseAdmin.Messaging;
 using Microsoft.EntityFrameworkCore;
 using Microting.eFormApi.BasePn.Infrastructure.Database.Entities;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities;
+using Microting.EformBackendConfigurationBase.Infrastructure.Enum;
+using AdhocTimeZone = Microting.EformBackendConfigurationBase.Infrastructure.Helpers.AdhocTimeZone;
 using NUnit.Framework;
 using Property = Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities.Property;
 using ServiceBackendConfigurationPlugin.Infrastructure.Helpers;
@@ -57,6 +59,8 @@ public class AdhocReminderJobTests
     // Not a real key: the fake sender never parses it and the job only checks that it is non-empty.
     private static readonly string ServiceAccountJson = $"{{\"type\":\"service_account\",\"project_id\":\"{ProjectId}\"}}";
 
+    private static readonly TimeZoneInfo Copenhagen = TimeZoneInfo.FindSystemTimeZoneById("Europe/Copenhagen");
+
     private static readonly BackendConfigurationDbContextHelper DbHelper = new(AdhocReminderJobDatabase.ConnectionString);
 
     private FakeAdhocReminderSender _sender;
@@ -67,7 +71,8 @@ public class AdhocReminderJobTests
     public async Task ResetAsync()
     {
         _sender = new FakeAdhocReminderSender();
-        _clock = new AdhocTestClock();
+        // The tenant zone defaults to Copenhagen; a server in UTC (the clock's local zone) must not matter.
+        _clock = new AdhocTestClock(Copenhagen);
 
         // Test data only, in a private test database.
         await using var db = DbHelper.GetDbContext();
@@ -80,7 +85,9 @@ public class AdhocReminderJobTests
         await db.DeviceTokenVersions.ExecuteDeleteAsync();
         await db.DeviceTokens.ExecuteDeleteAsync();
         await db.PluginConfigurationValues
-            .Where(x => x.Name == AdhocReminderJob.FeatureFlagKey || x.Name == AdhocReminderJob.ServiceAccountJsonKey)
+            .Where(x => x.Name == AdhocReminderJob.FeatureFlagKey
+                        || x.Name == AdhocReminderJob.ServiceAccountJsonKey
+                        || x.Name == AdhocTimeZone.SettingName)
             .ExecuteDeleteAsync();
 
         var property = new Property { Name = "Example Farm A/S", Address = "Eksempelvej 1" };
@@ -423,19 +430,83 @@ public class AdhocReminderJobTests
         Assert.That((await ReloadAsync(task.Id)).LastVisibleReminderSentAt, Is.Null);
     }
 
-    // ---------------------------------------------------------------- time zone (documents today's behaviour)
+    // ---------------------------------------------------------------- status
+
+    [TestCase(AdhocTaskStatus.ToDistribute)]
+    [TestCase(AdhocTaskStatus.Done)]
+    [TestCase(AdhocTaskStatus.Archived)]
+    public async Task ToDistributeDoneArchivedTasks_SendNothing(AdhocTaskStatus status)
+    {
+        // The booleans are left false on purpose: Status alone decides.
+        var task = await AssignedTaskWithTokenAsync(x =>
+        {
+            MakeDueVisible(x);
+            x.Deadline = new DateTime(2026, 12, 9);
+            x.DeadlineReminder = true;
+            x.Status = status;
+        });
+
+        await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
+
+        Assert.That(_sender.Sent, Is.Empty);
+        var stored = await ReloadAsync(task.Id);
+        Assert.That(stored.LastVisibleReminderSentAt, Is.Null);
+        Assert.That(stored.LastDeadlineReminderSentAt, Is.Null);
+    }
+
+    [Test]
+    public async Task InProgressTask_IsReminded()
+    {
+        var task = await AssignedTaskWithTokenAsync(x =>
+        {
+            MakeDueVisible(x);
+            x.Status = AdhocTaskStatus.InProgress;
+        });
+
+        await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
+
+        Assert.That(_sender.Sent.Select(x => x.Data["taskId"]), Is.EqualTo(new[] { task.Id.ToString() }));
+    }
+
+    // ---------------------------------------------------------------- marker writes
+
+    [Test]
+    public async Task MarkerWrite_DoesNotBumpVersionOrUpdatedAt()
+    {
+        var task = await AssignedTaskWithTokenAsync(x =>
+        {
+            MakeDueVisible(x);
+            x.Deadline = new DateTime(2026, 12, 9);
+            x.DeadlineReminder = true;
+        });
+        var before = await ReloadAsync(task.Id);
+        var versionRowsBefore = await VersionRowCountAsync(task.Id);
+
+        await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
+
+        Assert.That(_sender.Sent, Has.Count.EqualTo(2));
+        var after = await ReloadAsync(task.Id);
+        Assert.Multiple(async () =>
+        {
+            Assert.That(after.LastVisibleReminderSentAt, Is.EqualTo(new DateTime(2026, 12, 9, 8, 0, 0)));
+            Assert.That(after.LastDeadlineReminderSentAt, Is.EqualTo(new DateTime(2026, 12, 9, 8, 0, 0)));
+            Assert.That(after.Version, Is.EqualTo(before.Version));
+            Assert.That(after.UpdatedAt, Is.EqualTo(before.UpdatedAt));
+            Assert.That(await VersionRowCountAsync(task.Id), Is.EqualTo(versionRowsBefore));
+        });
+    }
+
+    // ---------------------------------------------------------------- tenant time zone
 
     /// <summary>
-    /// CURRENT BEHAVIOUR, expected to change: reminder times are compared against the server's LOCAL wall
-    /// clock (<c>TimeProvider.GetLocalNow()</c>, in production <c>DateTime.Now</c>), with no per-property or
-    /// per-user time zone and no UTC conversion — and the marker is stored as that local wall-clock value.
-    /// On a Europe/Copenhagen server (UTC+1 in December) an 08:00 reminder fires at 07:00 UTC. When reminder
-    /// times become time-zone aware, this test is meant to be rewritten, not kept green.
+    /// Replaces the pinned "server-local wall clock" behaviour: reminder times are tenant-local wall clock in
+    /// the zone from <c>BackendConfigurationSettings:AdhocTimeZone</c> (default Europe/Copenhagen), whatever the
+    /// server's own zone. The marker holds that tenant-local wall clock, the unit the evaluator compares in.
     /// </summary>
     [Test]
-    public async Task CurrentBehaviour_ReminderTimeIsServerLocalWallClock_NotUtc_MarkerStoredAsLocal()
+    public async Task NoZoneSetting_FiresAt0800Copenhagen_OnAUtcServer_MarkerStoredAsTenantLocal()
     {
-        _clock = new AdhocTestClock(TimeZoneInfo.FindSystemTimeZoneById("Europe/Copenhagen"));
+        _clock = new AdhocTestClock(TimeZoneInfo.Utc);
         var task = await AssignedTaskWithTokenAsync(x =>
         {
             x.Deadline = new DateTime(2026, 12, 9);
@@ -449,7 +520,154 @@ public class AdhocReminderJobTests
         await RunAtUtcAsync(new DateTimeOffset(2026, 12, 9, 7, 0, 0, TimeSpan.Zero)); // 08:00 in Copenhagen
         Assert.That(_sender.Sent, Has.Count.EqualTo(1));
         Assert.That((await ReloadAsync(task.Id)).LastDeadlineReminderSentAt,
-            Is.EqualTo(new DateTime(2026, 12, 9, 8, 0, 0)), "the marker holds the local wall clock, not 07:00 UTC");
+            Is.EqualTo(new DateTime(2026, 12, 9, 8, 0, 0)), "the marker holds the Copenhagen wall clock");
+    }
+
+    [Test]
+    public async Task TenantZoneLondon_FiresAt0800London()
+    {
+        await SetSettingAsync(AdhocTimeZone.SettingName, "Europe/London");
+        var task = await AssignedTaskWithTokenAsync(x =>
+        {
+            x.Deadline = new DateTime(2026, 12, 9);
+            x.DeadlineReminder = true;
+            x.DeadlineReminderTimeMinutes = 8 * 60;
+        });
+
+        // The server's own zone is Copenhagen (the fixture clock): 08:00 there is only 07:00 in London.
+        await RunAtUtcAsync(new DateTimeOffset(2026, 12, 9, 7, 0, 0, TimeSpan.Zero));
+        await RunAtUtcAsync(new DateTimeOffset(2026, 12, 9, 7, 59, 0, TimeSpan.Zero));
+        Assert.That(_sender.Sent, Is.Empty);
+
+        await RunAtUtcAsync(new DateTimeOffset(2026, 12, 9, 8, 0, 0, TimeSpan.Zero)); // 08:00 in London
+        Assert.That(_sender.Sent, Has.Count.EqualTo(1));
+        Assert.That((await ReloadAsync(task.Id)).LastDeadlineReminderSentAt,
+            Is.EqualTo(new DateTime(2026, 12, 9, 8, 0, 0)));
+    }
+
+    [Test]
+    public async Task DeadlineDateWithoutLegacyDeadline_IsUsed()
+    {
+        var task = await AssignedTaskWithTokenAsync(x =>
+        {
+            x.DeadlineDate = new DateOnly(2026, 12, 9);
+            x.DeadlineReminder = true;
+        });
+
+        await RunAtAsync(new DateTime(2026, 12, 9, 7, 59, 0));
+        Assert.That(_sender.Sent, Is.Empty);
+
+        await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
+        Assert.That(_sender.Sent.Single().Notification.Body, Is.EqualTo("Påmindelse: Opgaven har deadline 09-12-2026"));
+        Assert.That((await ReloadAsync(task.Id)).LastDeadlineReminderSentAt, Is.Not.Null);
+    }
+
+    [Test]
+    public async Task DeadlineDate_WinsOverTheLegacyDeadline()
+    {
+        await AssignedTaskWithTokenAsync(x =>
+        {
+            x.Deadline = new DateTime(2026, 12, 1);
+            x.DeadlineDate = new DateOnly(2026, 12, 10);
+            x.DeadlineReminder = true;
+        });
+
+        await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
+        Assert.That(_sender.Sent, Is.Empty, "the stale legacy date is not used");
+
+        await RunAtAsync(new DateTime(2026, 12, 10, 8, 0, 0));
+        Assert.That(_sender.Sent.Single().Notification.Body, Is.EqualTo("Påmindelse: Opgaven har deadline 10-12-2026"));
+    }
+
+    [Test]
+    public async Task LegacyUtcDeadline_IsReadAsItsTenantLocalDate()
+    {
+        // An app-written deadline: local midnight of 2026-12-09 in Copenhagen, stored as UTC.
+        await AssignedTaskWithTokenAsync(x =>
+        {
+            x.Deadline = new DateTime(2026, 12, 8, 23, 0, 0);
+            x.DeadlineReminder = true;
+        });
+
+        await RunAtAsync(new DateTime(2026, 12, 8, 23, 30, 0));
+        Assert.That(_sender.Sent, Is.Empty, "not the UTC date 2026-12-08");
+
+        await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
+        Assert.That(_sender.Sent.Single().Notification.Body, Is.EqualTo("Påmindelse: Opgaven har deadline 09-12-2026"));
+    }
+
+    // ---------------------------------------------------------------- rollout: markers written by the old code
+
+    /// <summary>
+    /// The old code read an app-written deadline (Copenhagen midnight as UTC) as its UTC date, the day before,
+    /// and wrote the marker then. The tenant-local date is a day later, but that one-shot reminder was sent.
+    /// </summary>
+    [Test]
+    public async Task OneShotSentByTheOldCodeOnTheUtcDate_IsNotResent()
+    {
+        var task = await AssignedTaskWithTokenAsync(x =>
+        {
+            x.Deadline = new DateTime(2026, 12, 8, 23, 0, 0); // Copenhagen midnight of 2026-12-09
+            x.DeadlineReminder = true;
+            x.LastDeadlineReminderSentAt = new DateTime(2026, 12, 8, 8, 5, 0); // old code: 08:00 on 2026-12-08
+        });
+
+        await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
+        await RunAtAsync(new DateTime(2026, 12, 10, 8, 0, 0));
+        await RunAtAsync(new DateTime(2027, 3, 1, 8, 0, 0));
+
+        Assert.That(_sender.Sent, Is.Empty);
+        Assert.That((await ReloadAsync(task.Id)).LastDeadlineReminderSentAt,
+            Is.EqualTo(new DateTime(2026, 12, 8, 8, 5, 0)), "the old marker is left as it was");
+    }
+
+    [Test]
+    public async Task OneShotWithAUtcLegacyDeadline_NeverReminded_FiresOnceAt0800OnTheTenantDate()
+    {
+        await AssignedTaskWithTokenAsync(x =>
+        {
+            x.Deadline = new DateTime(2026, 12, 8, 23, 0, 0); // Copenhagen midnight of 2026-12-09
+            x.DeadlineReminder = true;
+        });
+
+        await RunAtUtcAsync(new DateTimeOffset(2026, 12, 9, 6, 59, 0, TimeSpan.Zero)); // 07:59 Copenhagen
+        Assert.That(_sender.Sent, Is.Empty);
+
+        await RunAtUtcAsync(new DateTimeOffset(2026, 12, 9, 7, 0, 0, TimeSpan.Zero)); // 08:00 Copenhagen
+        await RunAtUtcAsync(new DateTimeOffset(2026, 12, 9, 8, 0, 0, TimeSpan.Zero));
+        await RunAtUtcAsync(new DateTimeOffset(2026, 12, 10, 7, 0, 0, TimeSpan.Zero));
+        Assert.That(_sender.Sent.Select(x => x.Notification.Body),
+            Is.EqualTo(new[] { "Påmindelse: Opgaven har deadline 09-12-2026" }));
+    }
+
+    [Test]
+    public async Task SummerTime_UtcLegacyDeadline_OldMarkerHolds_NewTaskFiresAt0800Copenhagen()
+    {
+        // 2027-06-15 00:00 in Copenhagen (UTC+2) is 2027-06-14 22:00Z.
+        var sentByOldCode = await TaskAsync(x =>
+        {
+            x.Deadline = new DateTime(2027, 6, 14, 22, 0, 0);
+            x.DeadlineReminder = true;
+            x.LastDeadlineReminderSentAt = new DateTime(2027, 6, 14, 8, 0, 0);
+        });
+        var neverReminded = await TaskAsync(x =>
+        {
+            x.Deadline = new DateTime(2027, 6, 14, 22, 0, 0);
+            x.DeadlineReminder = true;
+        });
+        await AssignAsync(sentByOldCode, AssignedSite);
+        await AssignAsync(neverReminded, AssignedSite);
+        await TokenAsync(AssignedSite, "phone-1");
+
+        await RunAtUtcAsync(new DateTimeOffset(2027, 6, 15, 5, 59, 0, TimeSpan.Zero)); // 07:59 Copenhagen
+        Assert.That(_sender.Sent, Is.Empty);
+
+        await RunAtUtcAsync(new DateTimeOffset(2027, 6, 15, 6, 0, 0, TimeSpan.Zero)); // 08:00 Copenhagen
+        await RunAtUtcAsync(new DateTimeOffset(2027, 6, 16, 6, 0, 0, TimeSpan.Zero));
+        Assert.That(_sender.Sent.Select(x => x.Data["taskId"]), Is.EqualTo(new[] { neverReminded.Id.ToString() }));
+        Assert.That(_sender.Sent.Single().Notification.Body, Is.EqualTo("Påmindelse: Opgaven har deadline 15-06-2027"));
+        Assert.That((await ReloadAsync(neverReminded.Id)).LastDeadlineReminderSentAt,
+            Is.EqualTo(new DateTime(2027, 6, 15, 8, 0, 0)));
     }
 
     // ---------------------------------------------------------------- wiring
@@ -567,6 +785,12 @@ public class AdhocReminderJobTests
         {
             await token.Delete(db);
         }
+    }
+
+    private static async Task<int> VersionRowCountAsync(int taskId)
+    {
+        await using var db = DbHelper.GetDbContext();
+        return await db.AdhocTaskVersions.CountAsync(x => x.AdhocTaskEntityId == taskId);
     }
 
     private static async Task<AdhocTaskEntity> ReloadAsync(int taskId)
