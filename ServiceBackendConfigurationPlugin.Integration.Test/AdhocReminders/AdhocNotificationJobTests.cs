@@ -260,6 +260,52 @@ public class AdhocNotificationJobTests
     }
 
     [Test]
+    public async Task TwoInstances_OverOneDatabase_SendEachRowExactlyOnce()
+    {
+        await TokenAsync("phone-1");
+        var ids = new int[20];
+        for (var i = 0; i < ids.Length; i++)
+        {
+            ids[i] = await RowAsync();
+        }
+
+        // Two service instances (pods) tick at the same moment; the process-local gate does not span them.
+        var other = new FakeAdhocReminderSender();
+        await Task.WhenAll(
+            Task.Run(() => new AdhocNotificationJob(DbHelper, _sender, _clock).TickAsync()),
+            Task.Run(() => new AdhocNotificationJob(DbHelper, other, _clock).TickAsync()));
+
+        Assert.That(_sender.Sent.Count + other.Sent.Count, Is.EqualTo(ids.Length), "every row once, none twice");
+        await using var db = DbHelper.GetDbContext();
+        Assert.That(await db.AdhocNotifications.CountAsync(n => ids.Contains(n.Id)
+            && n.Status == AdhocNotificationStatus.Sent), Is.EqualTo(ids.Length));
+    }
+
+    [Test]
+    public async Task CrashAfterSend_LeavesTheRowLeased_NotResentAtOnce()
+    {
+        await TokenAsync("phone-1");
+        var id = await RowAsync();
+        await using (var db = DbHelper.GetDbContext())
+        {
+            // A tick claimed the row and died after sending, before it wrote the outcome.
+            var row = await db.AdhocNotifications.AsNoTracking().SingleAsync(n => n.Id == id);
+            Assert.That(await AdhocNotificationJob.ClaimAsync(db, row, _clock.UtcNow.UtcDateTime), Is.Not.Null);
+            Assert.That(await AdhocNotificationJob.ClaimAsync(db, row, _clock.UtcNow.UtcDateTime), Is.Null,
+                "a row is claimed once");
+        }
+
+        var start = _clock.UtcNow;
+        await TickAsync(start.AddMinutes(1));
+        Assert.That(_sender.Sent, Is.Empty, "leased: not resent at once");
+        Assert.That((await ReloadAsync(id)).Status, Is.EqualTo(AdhocNotificationStatus.Pending));
+
+        await TickAsync(start + AdhocNotificationJob.Lease + TimeSpan.FromSeconds(1));
+        Assert.That(_sender.Sent, Has.Count.EqualTo(1), "retried once the lease ran out");
+        Assert.That((await ReloadAsync(id)).Status, Is.EqualTo(AdhocNotificationStatus.Sent));
+    }
+
+    [Test]
     public void Kind_IsTheWireName()
     {
         Assert.That(AdhocNotificationJob.Kind(AdhocNotificationType.Assigned), Is.EqualTo("assigned"));

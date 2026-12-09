@@ -28,6 +28,7 @@ using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
 using Microting.eForm.Infrastructure.Constants;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data;
+using Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities;
 
 namespace ServiceBackendConfigurationPlugin.Infrastructure.Helpers;
 
@@ -59,7 +60,7 @@ public sealed class SdkAdhocGroupMembers(eFormCore.Core core) : IAdhocGroupMembe
         }
 
         var propertySites = await db.PropertyWorkers.AsNoTracking()
-            .Where(pw => pw.PropertyId == propertyId && pw.WorkflowState != Constants.WorkflowStates.Removed)
+            .LiveOnProperty(propertyId, taskManagementOnly: false)
             .Select(pw => pw.WorkerId)
             .Distinct()
             .ToListAsync();
@@ -82,4 +83,17 @@ public sealed class SdkAdhocGroupMembers(eFormCore.Core core) : IAdhocGroupMembe
             .ToListAsync();
         return [..members];
     }
+}
+
+/// <summary>The PropertyWorkers filter the Adhoc recipient rules share (spec §13.3).</summary>
+public static class AdhocPropertyWorkers
+{
+    /// <summary>
+    /// Live rows of <paramref name="propertyId"/>; with <paramref name="taskManagementOnly"/> (AdhocAccessEnforced on)
+    /// only those that may receive tasks (TaskManagementEnabled not false).
+    /// </summary>
+    public static IQueryable<PropertyWorker> LiveOnProperty(this IQueryable<PropertyWorker> workers, int propertyId,
+        bool taskManagementOnly) =>
+        workers.Where(pw => pw.PropertyId == propertyId && pw.WorkflowState != Constants.WorkflowStates.Removed
+                            && (!taskManagementOnly || pw.TaskManagementEnabled != false));
 }

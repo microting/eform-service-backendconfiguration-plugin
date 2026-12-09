@@ -516,9 +516,7 @@ public class AdhocReminderJob : IJob
         var enforced = bool.TryParse(enforcedValue?.Trim(), out var on) && on;
 
         var propertyWorkers = (await db.PropertyWorkers.AsNoTracking()
-                .Where(x => x.PropertyId == task.PropertyId)
-                .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
-                .Where(x => !enforced || x.TaskManagementEnabled != false)
+                .LiveOnProperty(task.PropertyId, enforced)
                 .Select(x => x.WorkerId)
                 .ToListAsync())
             .ToHashSet();

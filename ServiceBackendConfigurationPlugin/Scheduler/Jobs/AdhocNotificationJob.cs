@@ -61,6 +61,9 @@ public class AdhocNotificationJob : IJob
     internal static readonly TimeSpan RetainFor = TimeSpan.FromDays(90);
     internal static readonly TimeSpan CredentialFaultRetry = TimeSpan.FromMinutes(5);
 
+    /// <summary>How long a claimed row is held: a tick that dies after sending leaves it for this long.</summary>
+    internal static readonly TimeSpan Lease = TimeSpan.FromMinutes(10);
+
     private const string AndroidChannelId = "high_importance_channel";
     private const int FcmBatchLimit = 500;
     private const int LastErrorLength = 500;
@@ -125,7 +128,8 @@ public class AdhocNotificationJob : IJob
         public void Dispose() => Gate.Release();
     }
 
-    private async Task TickAsync()
+    /// <summary>One tick without the process gate (tests run two instances over one database).</summary>
+    internal async Task TickAsync()
     {
         await using var db = _dbContextHelper.GetDbContext();
         var now = _time.GetUtcNow().UtcDateTime;
@@ -163,35 +167,75 @@ public class AdhocNotificationJob : IJob
 
         foreach (var row in rows)
         {
+            // Another instance (a second pod, a rollout overlap) may hold the row: send only what this tick claimed.
+            if (await ClaimAsync(db, row, now) is not { } claim)
+            {
+                continue;
+            }
+
             try
             {
-                await SendAsync(db, serviceAccountJson, row, now);
+                await SendAsync(db, serviceAccountJson, row, claim, now);
             }
             catch (Exception e)
             {
                 // One failing row retries on its own schedule; it must not sink the rest of the batch.
                 Console.WriteLine($"fail: AdhocNotificationJob row {row.Id} - {e.Message}");
                 SentrySdk.CaptureException(e);
-                await RetryLaterAsync(db, row, now, e.Message);
+                await RetryLaterAsync(db, claim, now, e.Message);
             }
         }
     }
 
+    /// <summary>A row this tick holds: its attempt count and the lease written on it.</summary>
+    internal sealed record Claim(int Id, int Attempts, DateTime LeasedUntil);
+
+    /// <summary>
+    /// Claims <paramref name="row"/> with one conditional UPDATE that matches only while the row is still Pending with
+    /// the NextAttemptAt and Attempts this tick read: NextAttemptAt moves to now + <see cref="Lease"/>. Of two
+    /// instances that read the same row exactly one claims it, and a crash after the send leaves the row leased (it is
+    /// retried once the lease runs out), never resent at once. Null when someone else claimed it.
+    /// </summary>
+    internal static async Task<Claim> ClaimAsync(BackendConfigurationPnDbContext db, AdhocNotification row,
+        DateTime now)
+    {
+        // datetime(6): the lease is compared again by the status write, so it must round-trip exactly.
+        var leasedUntil = ToMicroseconds(now + Lease);
+        var claimed = await db.AdhocNotifications
+            .Where(n => n.Id == row.Id && n.Status == AdhocNotificationStatus.Pending
+                        && n.NextAttemptAt == row.NextAttemptAt && n.Attempts == row.Attempts)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(n => n.NextAttemptAt, leasedUntil)
+                .SetProperty(n => n.UpdatedAt, now));
+        return claimed == 1 ? new Claim(row.Id, row.Attempts, leasedUntil) : null;
+    }
+
+    private static DateTime ToMicroseconds(DateTime value) => new(value.Ticks - value.Ticks % 10, value.Kind);
+
+    /// <summary>FCM's answers for one row: devices reached, transient failures, and an all-mismatch batch.</summary>
+    private sealed record SendResult(int Delivered, int Transient, bool CredentialFault);
+
     private async Task SendAsync(BackendConfigurationPnDbContext db, string serviceAccountJson,
-        AdhocNotification row, DateTime now)
+        AdhocNotification row, Claim claim, DateTime now)
     {
         var tokens = row.RecipientSiteId is { } siteId
             ? await AdhocReminderJob.SelectRecipientTokens(db.DeviceTokens, [siteId]).ToListAsync()
             : [];
         if (tokens.Count == 0)
         {
-            await SetStatusAsync(db, row.Id, AdhocNotificationStatus.Skipped, row.Attempts, row.NextAttemptAt, null,
+            await SetStatusAsync(db, claim, AdhocNotificationStatus.Skipped, claim.Attempts, claim.LeasedUntil, null,
                 "no device token", now);
             return;
         }
 
+        var result = await SendEachAsync(db, serviceAccountJson, tokens, BuildMessages(row, tokens));
+        await ApplyOutcomeAsync(db, claim, result, now);
+    }
+
+    private static List<Message> BuildMessages(AdhocNotification row, List<DeviceToken> tokens)
+    {
         var (title, body) = ReadPayload(row.PayloadJson);
-        var messages = tokens.Select(token => new Message
+        return tokens.Select(token => new Message
         {
             // See AdhocReminderJob: FCM registration tokens go in "token", not "fid".
 #pragma warning disable CS0618
@@ -209,7 +253,12 @@ public class AdhocNotificationJob : IJob
                 Notification = new AndroidNotification { ChannelId = AndroidChannelId },
             },
         }).ToList();
+    }
 
+    /// <summary>Sends in FCM-sized batches and prunes dead tokens, as AdhocReminderJob does.</summary>
+    private async Task<SendResult> SendEachAsync(BackendConfigurationPnDbContext db, string serviceAccountJson,
+        List<DeviceToken> tokens, List<Message> messages)
+    {
         var delivered = 0;
         var transient = 0;
         var credentialFault = false;
@@ -258,57 +307,73 @@ public class AdhocNotificationJob : IJob
             }
         }
 
-        if (delivered > 0)
+        return new SendResult(delivered, transient, credentialFault);
+    }
+
+    private static async Task ApplyOutcomeAsync(BackendConfigurationPnDbContext db, Claim claim, SendResult result,
+        DateTime now)
+    {
+        if (result.Delivered > 0)
         {
-            await SetStatusAsync(db, row.Id, AdhocNotificationStatus.Sent, row.Attempts, row.NextAttemptAt, now, null,
+            await SetStatusAsync(db, claim, AdhocNotificationStatus.Sent, claim.Attempts, claim.LeasedUntil, now, null,
                 now);
         }
-        else if (credentialFault)
+        else if (result.CredentialFault)
         {
             var fault =
-                $"AdhocNotificationJob - every message for notification {row.Id} failed with SenderIdMismatch: " +
+                $"AdhocNotificationJob - every message for notification {claim.Id} failed with SenderIdMismatch: " +
                 $"a credential fault ({AdhocReminderJob.ServiceAccountJsonKey}), not dead tokens. Pruning nothing; " +
                 $"retrying in {CredentialFaultRetry.TotalMinutes} minutes without counting an attempt.";
             Console.WriteLine($"fail: {fault}");
             SentrySdk.CaptureMessage(fault, SentryLevel.Error);
-            await SetStatusAsync(db, row.Id, AdhocNotificationStatus.Pending, row.Attempts,
+            await SetStatusAsync(db, claim, AdhocNotificationStatus.Pending, claim.Attempts,
                 now + CredentialFaultRetry, null, "credential fault (SenderIdMismatch)", now);
         }
-        else if (transient > 0)
+        else if (result.Transient > 0)
         {
-            await RetryLaterAsync(db, row, now, $"{transient} transient send failure(s)");
+            await RetryLaterAsync(db, claim, now, $"{result.Transient} transient send failure(s)");
         }
         else
         {
             // Every token was dead and has been pruned: nobody left to reach.
-            await SetStatusAsync(db, row.Id, AdhocNotificationStatus.Skipped, row.Attempts, row.NextAttemptAt, null,
+            await SetStatusAsync(db, claim, AdhocNotificationStatus.Skipped, claim.Attempts, claim.LeasedUntil, null,
                 "no live device token", now);
         }
     }
 
     /// <summary>Attempts + 1; the next try after 2^(attempts - 1) minutes, Failed at <see cref="MaxAttempts"/>.</summary>
-    private static Task RetryLaterAsync(BackendConfigurationPnDbContext db, AdhocNotification row, DateTime now,
-        string error)
+    private static Task RetryLaterAsync(BackendConfigurationPnDbContext db, Claim claim, DateTime now, string error)
     {
-        var attempts = row.Attempts + 1;
-        return attempts >= MaxAttempts
-            ? SetStatusAsync(db, row.Id, AdhocNotificationStatus.Failed, attempts, row.NextAttemptAt, null, error, now)
-            : SetStatusAsync(db, row.Id, AdhocNotificationStatus.Pending, attempts,
-                now + TimeSpan.FromMinutes(Math.Pow(2, attempts - 1)), null, error, now);
+        var attempts = claim.Attempts + 1;
+        if (attempts >= MaxAttempts)
+        {
+            return SetStatusAsync(db, claim, AdhocNotificationStatus.Failed, attempts, claim.LeasedUntil, null, error,
+                now);
+        }
+
+        return SetStatusAsync(db, claim, AdhocNotificationStatus.Pending, attempts,
+            now + TimeSpan.FromMinutes(Math.Pow(2, attempts - 1)), null, error, now);
     }
 
-    /// <summary>A direct column update: AdhocNotifications has no Versions table (spec §4.4).</summary>
-    private static Task SetStatusAsync(BackendConfigurationPnDbContext db, int id, AdhocNotificationStatus status,
-        int attempts, DateTime nextAttemptAt, DateTime? sentAt, string lastError, DateTime now)
+    /// <summary>
+    /// A direct column update (AdhocNotifications has no Versions table, spec §4.4), and only while this tick's claim
+    /// still holds: the row is Pending with the claimed attempt count and lease.
+    /// </summary>
+    private static Task SetStatusAsync(BackendConfigurationPnDbContext db, Claim claim,
+        AdhocNotificationStatus status, int attempts, DateTime nextAttemptAt, DateTime? sentAt, string lastError,
+        DateTime now)
     {
         var error = lastError is { Length: > LastErrorLength } ? lastError[..LastErrorLength] : lastError;
-        return db.AdhocNotifications.Where(n => n.Id == id).ExecuteUpdateAsync(s => s
-            .SetProperty(n => n.Status, status)
-            .SetProperty(n => n.Attempts, attempts)
-            .SetProperty(n => n.NextAttemptAt, nextAttemptAt)
-            .SetProperty(n => n.SentAt, sentAt)
-            .SetProperty(n => n.LastError, error)
-            .SetProperty(n => n.UpdatedAt, now));
+        return db.AdhocNotifications
+            .Where(n => n.Id == claim.Id && n.Status == AdhocNotificationStatus.Pending
+                        && n.Attempts == claim.Attempts && n.NextAttemptAt == claim.LeasedUntil)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(n => n.Status, status)
+                .SetProperty(n => n.Attempts, attempts)
+                .SetProperty(n => n.NextAttemptAt, nextAttemptAt)
+                .SetProperty(n => n.SentAt, sentAt)
+                .SetProperty(n => n.LastError, error)
+                .SetProperty(n => n.UpdatedAt, now));
     }
 
     private static Task SkipStaleRowsAsync(BackendConfigurationPnDbContext db, DateTime now)

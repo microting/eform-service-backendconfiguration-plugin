@@ -547,19 +547,10 @@ public class Core : ISdkEventHandler
         _scheduleTimer = new Timer(Callback, null, TimeSpan.Zero, TimeSpan.FromMinutes(60));
 
         // Adhoc push outbox (spec §15): the plugin queues AdhocNotifications rows with each dispatch, reassign and
-        // completion; this drains them every minute. Non-overlapping inside the job.
-        async void AdhocNotificationCallback(object x)
-        {
-            try
-            {
-                await _container.Resolve<AdhocNotificationJob>().Execute();
-            }
-            catch (Exception e)
-            {
-                Console.WriteLine($"fail: AdhocNotificationJob - {e.Message}");
-                SentrySdk.CaptureException(e);
-            }
-        }
+        // completion; this drains them every minute. Execute catches everything itself and the ticks do not overlap;
+        // the job is resolved here, so a wiring fault surfaces at start-up and not inside the async void callback.
+        var adhocNotificationJob = _container.Resolve<AdhocNotificationJob>();
+        async void AdhocNotificationCallback(object x) => await adhocNotificationJob.Execute();
 
         _adhocNotificationTimer = new Timer(
             AdhocNotificationCallback, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
