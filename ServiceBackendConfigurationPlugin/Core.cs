@@ -79,6 +79,7 @@ public class Core : ISdkEventHandler
     private static int _numberOfWorkers = 1;
     private BackendConfigurationPnDbContext _dbContext;
     private Timer _scheduleTimer;
+    private Timer _adhocNotificationTimer;
     private Timer _driveScheduleTimer;
     private TaskReminderDeliveryLoop _taskReminderLoop;
     private ItemsPlanningPnDbContext _itemsPlanningDbContext;
@@ -301,6 +302,7 @@ public class Core : ISdkEventHandler
                 _container.Register(Component.For<SearchListJob>());
                 _container.Register(Component.For<IAdhocReminderSender>().ImplementedBy<FirebaseAdhocReminderSender>());
                 _container.Register(Component.For<AdhocReminderJob>());
+                _container.Register(Component.For<AdhocNotificationJob>());
                 _container.Register(Component.For<TailBiteDailyJob>());
                 _container.Register(Component.For<DriveChannelRenewalJob>());
                 _container.Register(Component.For<DriveTokenKeepaliveJob>());
@@ -541,6 +543,24 @@ public class Core : ISdkEventHandler
         }
 
         _scheduleTimer = new Timer(Callback, null, TimeSpan.Zero, TimeSpan.FromMinutes(60));
+
+        // Adhoc push outbox (spec §15): the plugin queues AdhocNotifications rows with each dispatch, reassign and
+        // completion; this drains them every minute. Non-overlapping inside the job.
+        async void AdhocNotificationCallback(object x)
+        {
+            try
+            {
+                await _container.Resolve<AdhocNotificationJob>().Execute();
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine($"fail: AdhocNotificationJob - {e.Message}");
+                SentrySdk.CaptureException(e);
+            }
+        }
+
+        _adhocNotificationTimer = new Timer(
+            AdhocNotificationCallback, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
 
         // Google Drive integration (PR-6): one daily timer fires the
         // channel-renewal, reconcile, and keep-alive jobs sequentially.
