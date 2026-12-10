@@ -121,6 +121,8 @@ public class AdhocReminderJob : IJob
     ///    BackendConfiguration.Pn.Integration.Test/DeviceTokenRecipientSeamTests.cs,
     ///    and the app_id the SettingsGrpcService push-token endpoint persists;
     ///  - flutter-adhoc — the app_id the client sends when registering;
+    ///  - eform-backendconfiguration-plugin — <c>AdhocNotificationOutbox.AdhocAppId</c>, the token filter of the
+    ///    SubmittedToLeaders trigger and the app_id whose UserNotificationPreferences this service reads;
     ///  - this constant.
     /// </summary>
     public const string AdhocAppId = "adhoc";
@@ -509,7 +511,13 @@ public class AdhocReminderJob : IJob
     /// intersected with the live PropertyWorkers of the property, which skip TaskManagementEnabled = false while
     /// AdhocAccessEnforced is on.
     /// </summary>
-    internal async Task<List<int>> RecipientSiteIdsAsync(BackendConfigurationPnDbContext db, AdhocTaskEntity task)
+    internal Task<List<int>> RecipientSiteIdsAsync(BackendConfigurationPnDbContext db, AdhocTaskEntity task) =>
+        RecipientSiteIdsAsync(db, task, _groups);
+
+    /// <inheritdoc cref="RecipientSiteIdsAsync(BackendConfigurationPnDbContext, AdhocTaskEntity)"/>
+    /// <remarks>Shared with <see cref="AdhocOverdueScanner"/>: the Overdue push goes to the reminder recipients.</remarks>
+    internal static async Task<List<int>> RecipientSiteIdsAsync(BackendConfigurationPnDbContext db,
+        AdhocTaskEntity task, IAdhocGroupMembers groups)
     {
         var enforcedValue = (await db.PluginConfigurationValues.AsNoTracking()
             .FirstOrDefaultAsync(x => x.Name == AccessEnforcedKey))?.Value;
@@ -539,7 +547,7 @@ public class AdhocReminderJob : IJob
             .ToListAsync();
         if (groupIds.Count > 0)
         {
-            recipients.UnionWith(await _groups.LiveMemberSiteIdsOnPropertyAsync(groupIds, task.PropertyId, db));
+            recipients.UnionWith(await groups.LiveMemberSiteIdsOnPropertyAsync(groupIds, task.PropertyId, db));
         }
 
         recipients.IntersectWith(propertyWorkers);

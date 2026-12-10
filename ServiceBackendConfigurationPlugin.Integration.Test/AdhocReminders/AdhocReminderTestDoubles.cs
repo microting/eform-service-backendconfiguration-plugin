@@ -92,3 +92,48 @@ public sealed class FakeAdhocGroupMembers : IAdhocGroupMembers
         return tagIds.SelectMany(id => MembersByTag.GetValueOrDefault(id, [])).Where(onProperty.Contains).ToHashSet();
     }
 }
+
+/// <summary>Site languages by table; a site not listed has none (Danish).</summary>
+public sealed class FakeAdhocSiteLanguages : IAdhocSiteLanguages
+{
+    public Dictionary<int, string> BySite { get; } = [];
+
+    public Task<Dictionary<int, string>> LanguageCodesAsync(IReadOnlyCollection<int> siteIds) =>
+        Task.FromResult(siteIds.Where(BySite.ContainsKey).ToDictionary(id => id, id => BySite[id]));
+}
+
+/// <summary>Records every e-mail instead of sending it; <see cref="Key"/> is the tenant key, <see cref="Throw"/> fails the send.</summary>
+public sealed class FakeAdhocEmailSender : IAdhocEmailSender
+{
+    // Not a real key: nothing is ever sent.
+    public string Key { get; set; } = "fake-sendgrid-" + "key";
+
+    public Exception Throw { get; set; }
+
+    public List<(string To, string Subject, string Text)> Sent { get; } = [];
+
+    public string ReadKey() => Key;
+
+    public Task SendAsync(string key, string to, string subject, string text)
+    {
+        if (Throw != null)
+        {
+            return Task.FromException(Throw);
+        }
+
+        Sent.Add((to, subject, text));
+        return Task.CompletedTask;
+    }
+}
+
+/// <summary>The outbox job as Core.cs builds it, with fakes for FCM, e-mail, groups and languages.</summary>
+public static class AdhocJobs
+{
+    public static ServiceBackendConfigurationPlugin.Scheduler.Jobs.AdhocNotificationJob Notification(
+        BackendConfigurationDbContextHelper db, IAdhocReminderSender sender, TimeProvider clock,
+        IAdhocEmailSender email = null, IAdhocGroupMembers groups = null, IAdhocSiteLanguages languages = null) =>
+        new(db, sender, clock,
+            new ServiceBackendConfigurationPlugin.Scheduler.Jobs.AdhocOverdueScanner(
+                groups ?? new FakeAdhocGroupMembers(), languages ?? new FakeAdhocSiteLanguages()),
+            email ?? new FakeAdhocEmailSender());
+}

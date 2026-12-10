@@ -24,6 +24,8 @@ SOFTWARE.
 
 using System;
 using System.Collections.Generic;
+using System.Data.Common;
+using System.Globalization;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
@@ -32,25 +34,38 @@ using FirebaseAdmin.Messaging;
 using Microsoft.EntityFrameworkCore;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities;
+using Microting.eForm.Infrastructure.Constants;
 using Microting.EformBackendConfigurationBase.Infrastructure.Enum;
+using Microting.EformBackendConfigurationBase.Infrastructure.Helpers;
 using Sentry;
 using ServiceBackendConfigurationPlugin.Infrastructure.Helpers;
 
 namespace ServiceBackendConfigurationPlugin.Scheduler.Jobs;
 
 /// <summary>
-/// Drains the Adhoc push outbox (spec §15, decision J16) every minute. The plugin writes one Pending
-/// <c>AdhocNotifications</c> row per recipient site, with the rendered title and body, in the transaction of the
-/// trigger (Udsend, Reassign, create, completion); this job sends each row to the site's adhoc-app devices through
-/// the <see cref="AdhocReminderJob.FirebaseAppName"/> FirebaseApp, with the reminder job's token selection
-/// (<see cref="AdhocReminderJob.SelectRecipientTokens"/>), credential-fault rule
-/// (<see cref="AdhocReminderJob.IsCredentialFaultBatch"/>) and dead-token pruning.
+/// Drains the Adhoc outbox (spec §15, decision J16) every minute. The plugin writes one Pending
+/// <c>AdhocNotifications</c> row per recipient, with the rendered texts, in the transaction of the trigger (Udsend,
+/// Reassign, create, completion, submission, comment); <see cref="AdhocOverdueScanner"/> adds the Overdue rows at the
+/// start of each tick. This job is the only sender, and claims every row before it sends it.
 ///
-/// Row outcome: Sent when any device got it; Skipped when the site has no live device; when every send failed
+/// Push rows go to the site's adhoc-app devices through the <see cref="AdhocReminderJob.FirebaseAppName"/>
+/// FirebaseApp, with the reminder job's token selection (<see cref="AdhocReminderJob.SelectRecipientTokens"/>),
+/// credential-fault rule (<see cref="AdhocReminderJob.IsCredentialFaultBatch"/>) and dead-token pruning. After the
+/// claim, the recipient's own preferences apply (phase 4): an Overdue row for a task no longer New/InProgress is
+/// Skipped ("task closed"); a category the recipient switched off is Skipped ("muted by preferences"); inside the
+/// recipient's quiet hours the row goes back to Pending until the window ends, without counting an attempt, and is
+/// then sent once.
+///
+/// E-mail rows (leaders without the app, <see cref="IAdhocEmailSender"/>) need no FCM credential: a per-event row is
+/// sent at once; summary rows that are due are mailed as one e-mail per address. No tenant SendGrid key, or a missing
+/// or synthetic phone address, = Skipped. Quiet hours never apply to e-mail.
+///
+/// Push outcome: Sent when any device got it; Skipped when the site has no live device; when every send failed
 /// transiently, retried with exponential backoff (1, 2, 4, 8 minutes) and Failed at the fifth attempt; an
-/// all-SenderIdMismatch batch is a credential fault and retries in 5 minutes without counting an attempt. A row still Pending after 24 hours is
-/// Skipped ("stale"), so a tenant without the service-account JSON builds no burst for the day it is set. Rows that
-/// are no longer Pending are deleted after 90 days (O-11), 500 per tick.
+/// all-SenderIdMismatch batch is a credential fault and retries in 5 minutes without counting an attempt. A row whose
+/// NextAttemptAt is more than 24 hours past is Skipped ("stale"), so a tenant without the service-account JSON builds
+/// no burst for the day it is set, while a row held for quiet hours or a summary (NextAttemptAt in the future) never
+/// goes stale. Rows that are no longer Pending are deleted after 90 days (O-11), 500 per tick.
 /// </summary>
 public class AdhocNotificationJob : IJob
 {
@@ -64,9 +79,27 @@ public class AdhocNotificationJob : IJob
     /// <summary>How long a claimed row is held: a tick that dies after sending leaves it for this long.</summary>
     internal static readonly TimeSpan Lease = TimeSpan.FromMinutes(10);
 
+    /// <summary>The synthetic address of a phone-only login (O-5); never mailed.</summary>
+    internal const string PhoneOnlyAddressDomain = "@phone.invalid";
+
+    /// <summary>Payload mode of a daily-summary e-mail row (the plugin's AdhocNotificationOutbox).</summary>
+    private const string SummaryMode = "summary";
+
+    /// <summary>How the summary mode appears in the stored payload JSON, to select summary rows in SQL.</summary>
+    private const string SummaryModeJson = "\"mode\":\"summary\"";
+
+    private static readonly JsonSerializerOptions PayloadJson = new(JsonSerializerDefaults.Web);
+
     private const string AndroidChannelId = "high_importance_channel";
     private const int FcmBatchLimit = 500;
     private const int LastErrorLength = 500;
+
+    /// <summary>"jane.doe@example.org" → "j***@example.org": logs never carry the full address.</summary>
+    internal static string Mask(string address)
+    {
+        var at = address?.IndexOf('@') ?? -1;
+        return at <= 0 ? "***" : $"{address![0]}***{address[at..]}";
+    }
 
     /// <summary>One tick at a time per process: a slow tick makes the next ones return at once.</summary>
     private static readonly SemaphoreSlim Gate = new(1, 1);
@@ -76,13 +109,18 @@ public class AdhocNotificationJob : IJob
     private readonly BackendConfigurationDbContextHelper _dbContextHelper;
     private readonly IAdhocReminderSender _sender;
     private readonly TimeProvider _time;
+    private readonly AdhocOverdueScanner _overdue;
+    private readonly IAdhocEmailSender _email;
 
     public AdhocNotificationJob(
-        BackendConfigurationDbContextHelper dbContextHelper, IAdhocReminderSender sender, TimeProvider time)
+        BackendConfigurationDbContextHelper dbContextHelper, IAdhocReminderSender sender, TimeProvider time,
+        AdhocOverdueScanner overdue, IAdhocEmailSender email)
     {
         _dbContextHelper = dbContextHelper;
         _sender = sender;
         _time = time;
+        _overdue = overdue;
+        _email = email;
     }
 
     public async Task Execute()
@@ -136,17 +174,36 @@ public class AdhocNotificationJob : IJob
 
         await DeleteOldRowsAsync(db, now);
         await SkipStaleRowsAsync(db, now);
+        await _overdue.ScanAsync(db, now);
 
-        var rows = await db.AdhocNotifications.AsNoTracking()
-            .Where(n => n.Status == AdhocNotificationStatus.Pending && n.NextAttemptAt <= now)
+        var due = db.AdhocNotifications.AsNoTracking()
+            .Where(n => n.Status == AdhocNotificationStatus.Pending && n.NextAttemptAt <= now);
+        // Every due summary row, outside the batch limit, so one address always gets one mail.
+        var summaries = await due
+            .Where(n => n.Channel == AdhocNotificationChannel.Email && n.PayloadJson.Contains(SummaryModeJson))
+            .OrderBy(n => n.Id)
+            .ToListAsync();
+        var rows = await due
+            .Where(n => !(n.Channel == AdhocNotificationChannel.Email && n.PayloadJson.Contains(SummaryModeJson)))
             .OrderBy(n => n.Id)
             .Take(BatchSize)
             .ToListAsync();
-        if (rows.Count == 0)
+
+        var emails = rows.Where(r => r.Channel == AdhocNotificationChannel.Email).Concat(summaries).ToList();
+        if (emails.Count > 0)
         {
-            return;
+            await SendEmailsAsync(db, emails, now);
         }
 
+        var pushes = rows.Where(r => r.Channel == AdhocNotificationChannel.Push).ToList();
+        if (pushes.Count > 0)
+        {
+            await SendPushesAsync(db, pushes, now);
+        }
+    }
+
+    private async Task SendPushesAsync(BackendConfigurationPnDbContext db, List<AdhocNotification> rows, DateTime now)
+    {
         var serviceAccountJson = (await db.PluginConfigurationValues
             .FirstOrDefaultAsync(x => x.Name == AdhocReminderJob.ServiceAccountJsonKey))?.Value;
         if (string.IsNullOrEmpty(serviceAccountJson))
@@ -165,6 +222,12 @@ public class AdhocNotificationJob : IJob
         _missingCredentialsLogged = false;
         _sender.Prepare(serviceAccountJson);
 
+        // Loaded once per tick for the batch: the recipients' preferences, the tenant zone, the overdue tasks' status.
+        var prefs = await AdhocRecipientPrefs.LoadAsync(db,
+            rows.Where(r => r.RecipientSiteId != null).Select(r => r.RecipientSiteId!.Value).ToList());
+        var zone = await AdhocTimeZone.ResolveAsync(db);
+        var openTaskIds = await LoadOpenOverdueTaskIdsAsync(db, rows);
+
         foreach (var row in rows)
         {
             // Another instance (a second pod, a rollout overlap) may hold the row: send only what this tick claimed.
@@ -175,7 +238,22 @@ public class AdhocNotificationJob : IJob
 
             try
             {
-                await SendAsync(db, serviceAccountJson, row, claim, now);
+                var stored = row.RecipientSiteId is { } site ? prefs.GetValueOrDefault(site) : null;
+                var decision = Decide(row, stored, openTaskIds, zone, now);
+                if (decision.SkipReason != null)
+                {
+                    await SkipAsync(db, claim, decision.SkipReason, now);
+                }
+                else if (decision.HoldUntil is { } windowEnd)
+                {
+                    // Held, not dropped: back to Pending until the window ends; no attempt is counted.
+                    await SetStatusAsync(db, claim, AdhocNotificationStatus.Pending, claim.Attempts,
+                        ToMicroseconds(windowEnd), null, "quiet hours", now);
+                }
+                else
+                {
+                    await SendAsync(db, serviceAccountJson, row, claim, now);
+                }
             }
             catch (Exception e)
             {
@@ -184,6 +262,256 @@ public class AdhocNotificationJob : IJob
                 SentrySdk.CaptureException(e);
                 await RetryLaterAsync(db, claim, now, e.Message);
             }
+        }
+    }
+
+    /// <summary>What to do with a claimed push row: skip (with the reason), hold until an instant, or send (both null).</summary>
+    internal sealed record PushDecision(string SkipReason, DateTime? HoldUntil);
+
+    /// <summary>
+    /// A closed task's Overdue row is skipped ("task closed"); a category the recipient switched off is skipped ("muted
+    /// by preferences"); inside the recipient's quiet hours the row is held until the window ends. Quiet hours apply
+    /// only to a recipient with a stored row (<paramref name="stored"/>), i.e. who uses the new app's settings (owner
+    /// decision 2026-12-10); without one the categories are the defaults (all on) and the row is sent at once.
+    /// </summary>
+    internal static PushDecision Decide(AdhocNotification row, UserNotificationPreference stored,
+        IReadOnlySet<int> openOverdueTaskIds, TimeZoneInfo zone, DateTime now)
+    {
+        if (row.Type == AdhocNotificationType.Overdue && !openOverdueTaskIds.Contains(row.AdhocTaskId))
+        {
+            return new PushDecision("task closed", null);
+        }
+
+        if (stored != null && !UserNotificationPreferenceDefaults.Allows(stored, row.Type))
+        {
+            return new PushDecision("muted by preferences", null);
+        }
+
+        var holdUntil = stored is { QuietHoursEnabled: true }
+            ? AdhocQuietHours.DeferUntil(now, zone, stored.QuietStartMinutes, stored.QuietEndMinutes)
+            : null;
+        return new PushDecision(null, holdUntil);
+    }
+
+    /// <summary>The tasks of the batch's Overdue rows that are still live and New/InProgress.</summary>
+    private static async Task<HashSet<int>> LoadOpenOverdueTaskIdsAsync(BackendConfigurationPnDbContext db,
+        List<AdhocNotification> rows)
+    {
+        var taskIds = rows.Where(r => r.Type == AdhocNotificationType.Overdue).Select(r => r.AdhocTaskId)
+            .Distinct().ToList();
+        if (taskIds.Count == 0)
+        {
+            return [];
+        }
+
+        return (await db.AdhocTasks.AsNoTracking()
+                .Where(t => taskIds.Contains(t.Id) && t.WorkflowState != Constants.WorkflowStates.Removed
+                            && (t.Status == AdhocTaskStatus.New || t.Status == AdhocTaskStatus.InProgress))
+                .Select(t => t.Id)
+                .ToListAsync())
+            .ToHashSet();
+    }
+
+    private static Task SkipAsync(BackendConfigurationPnDbContext db, Claim claim, string reason, DateTime now) =>
+        SetStatusAsync(db, claim, AdhocNotificationStatus.Skipped, claim.Attempts, claim.LeasedUntil, null, reason, now);
+
+    // ---------------------------------------------------------------- e-mail
+
+    /// <summary>
+    /// The e-mail payload the plugin wrote: per event {mode, to, title, body}; summary {mode, to, subject, subjectOne,
+    /// line}, subject keeping {n} and subjectOne the subject for a single task.
+    /// </summary>
+    private sealed record EmailPayload(string Mode, string To, string Title, string Body, string Subject,
+        string SubjectOne, string Line);
+
+    private async Task SendEmailsAsync(BackendConfigurationPnDbContext db, List<AdhocNotification> rows, DateTime now)
+    {
+        var key = _email.ReadKey();
+        var parsed = new List<(AdhocNotification Row, EmailPayload Payload)>();
+        foreach (var row in rows)
+        {
+            if (ReadEmailPayload(row.PayloadJson) is { } payload)
+            {
+                parsed.Add((row, payload));
+            }
+            else if (await ClaimAsync(db, row, now) is { } claim)
+            {
+                // One malformed row must not stop the rest of the e-mail: it fails on its own (id only, no address).
+                Console.WriteLine($"fail: AdhocNotificationJob - e-mail row {row.Id} has an unreadable payload");
+                await SetStatusAsync(db, claim, AdhocNotificationStatus.Failed, claim.Attempts, claim.LeasedUntil,
+                    null, "unreadable payload", now);
+            }
+        }
+
+        foreach (var (row, payload) in parsed.Where(p => p.Payload.Mode != SummaryMode))
+        {
+            if (await ClaimAsync(db, row, now) is not { } claim)
+            {
+                continue;
+            }
+
+            await DeliverAsync(db, [claim], key, payload.To, payload.Title, payload.Body, now);
+        }
+
+        foreach (var group in parsed.Where(p => p.Payload.Mode == SummaryMode)
+                     .GroupBy(p => p.Payload.To ?? "", StringComparer.OrdinalIgnoreCase))
+        {
+            await SendSummaryAsync(db, group.ToList(), key, now);
+        }
+    }
+
+    /// <summary>
+    /// One address's due summary rows: all claimed together or not at all (so two instances never split one summary
+    /// into two mails); lines of removed tasks dropped ("task removed"); the rest mailed as one e-mail whose subject is
+    /// the first row's template with {n} = the number of lines, or its single-task subject for one line.
+    /// Delivery is at least once: a crash after SendGrid accepted the mail and before the Sent status is written leaves
+    /// the rows leased; once the lease runs out they are mailed again (the same for a per-event e-mail).
+    /// </summary>
+    private async Task SendSummaryAsync(BackendConfigurationPnDbContext db,
+        List<(AdhocNotification Row, EmailPayload Payload)> group, string key, DateTime now)
+    {
+        var claims = await ClaimAllAsync(db, group.Select(g => g.Row).ToList(), now);
+        if (claims == null)
+        {
+            return;
+        }
+
+        var taskIds = group.Select(g => g.Row.AdhocTaskId).Distinct().ToList();
+        var liveTaskIds = (await db.AdhocTasks.AsNoTracking()
+                .Where(t => taskIds.Contains(t.Id) && t.WorkflowState != Constants.WorkflowStates.Removed)
+                .Select(t => t.Id)
+                .ToListAsync())
+            .ToHashSet();
+
+        var kept = new List<(Claim Claim, EmailPayload Payload)>();
+        foreach (var (row, payload) in group.OrderBy(g => g.Row.Id))
+        {
+            var claim = claims[row.Id];
+            if (liveTaskIds.Contains(row.AdhocTaskId))
+            {
+                kept.Add((claim, payload));
+            }
+            else
+            {
+                await SkipAsync(db, claim, "task removed", now);
+            }
+        }
+
+        if (kept.Count == 0)
+        {
+            return;
+        }
+
+        var first = kept[0].Payload;
+        var subject = kept.Count == 1 && !string.IsNullOrEmpty(first.SubjectOne)
+            ? first.SubjectOne
+            : (first.Subject ?? "").Replace("{n}", kept.Count.ToString(CultureInfo.InvariantCulture));
+        var text = string.Join("\n", kept.Select(k => k.Payload.Line));
+        await DeliverAsync(db, kept.Select(k => k.Claim).ToList(), key, first.To, subject, text, now);
+    }
+
+    /// <summary>
+    /// Sends one e-mail for <paramref name="claims"/> and writes the same outcome on each: no key = Skipped ("no mail
+    /// settings"); no usable address = Skipped ("no address"); accepted = Sent; key rejected = Failed; else retried.
+    /// </summary>
+    private async Task DeliverAsync(BackendConfigurationPnDbContext db, List<Claim> claims, string key, string to,
+        string subject, string text, DateTime now)
+    {
+        if (string.IsNullOrEmpty(key))
+        {
+            await ForEachAsync(claims, c => SkipAsync(db, c, "no mail settings", now));
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(to) || !to.Contains('@')
+            || to.EndsWith(PhoneOnlyAddressDomain, StringComparison.OrdinalIgnoreCase))
+        {
+            await ForEachAsync(claims, c => SkipAsync(db, c, "no address", now));
+            return;
+        }
+
+        try
+        {
+            await _email.SendAsync(key, to, subject, text);
+            await ForEachAsync(claims, c => SetStatusAsync(db, c, AdhocNotificationStatus.Sent, c.Attempts,
+                c.LeasedUntil, now, null, now));
+        }
+        catch (AdhocEmailAuthException e)
+        {
+            Console.WriteLine($"fail: AdhocNotificationJob e-mail to {Mask(to)} - {e.Message}");
+            SentrySdk.CaptureException(e);
+            await ForEachAsync(claims, c => SetStatusAsync(db, c, AdhocNotificationStatus.Failed, c.Attempts + 1,
+                c.LeasedUntil, null, e.Message, now));
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine($"fail: AdhocNotificationJob e-mail to {Mask(to)} - {e.Message}");
+            await ForEachAsync(claims, c => RetryLaterAsync(db, c, now, e.Message));
+        }
+    }
+
+    private static async Task ForEachAsync(IEnumerable<Claim> claims, Func<Claim, Task> write)
+    {
+        foreach (var claim in claims)
+        {
+            await write(claim);
+        }
+    }
+
+    /// <summary>The row's e-mail payload, or null when it is not readable JSON of that shape.</summary>
+    private static EmailPayload ReadEmailPayload(string payloadJson)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<EmailPayload>(string.IsNullOrEmpty(payloadJson) ? "{}" : payloadJson,
+                PayloadJson);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Claims every row of <paramref name="rows"/> in one transaction, or none: when another instance holds any of
+    /// them the transaction rolls back and null is returned (that instance mails the summary).
+    /// </summary>
+    private static async Task<Dictionary<int, Claim>> ClaimAllAsync(BackendConfigurationPnDbContext db,
+        List<AdhocNotification> rows, DateTime now)
+    {
+        var leasedUntil = ToMicroseconds(now + Lease);
+        var ids = rows.Select(r => r.Id).ToList();
+        try
+        {
+            // The context retries on transient faults, so a user transaction runs inside its execution strategy.
+            return await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+            {
+                await using var transaction = await db.Database.BeginTransactionAsync();
+                var claimed = await db.AdhocNotifications
+                    .Where(n => ids.Contains(n.Id) && n.Status == AdhocNotificationStatus.Pending
+                                && n.NextAttemptAt <= now)
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(n => n.NextAttemptAt, leasedUntil)
+                        .SetProperty(n => n.UpdatedAt, now));
+                if (claimed != ids.Count)
+                {
+                    await transaction.RollbackAsync();
+                    return null;
+                }
+
+                var attempts = await db.AdhocNotifications.AsNoTracking()
+                    .Where(n => ids.Contains(n.Id))
+                    .Select(n => new { n.Id, n.Attempts })
+                    .ToListAsync();
+                await transaction.CommitAsync();
+                return attempts.ToDictionary(a => a.Id, a => new Claim(a.Id, a.Attempts, leasedUntil));
+            });
+        }
+        catch (Exception e) when (e is DbException or InvalidOperationException { InnerException: DbException })
+        {
+            // A lock wait or deadlock with the other instance: it holds the rows; leave them to it.
+            Console.WriteLine($"info: AdhocNotificationJob - summary claim lost ({e.Message})");
+            return null;
         }
     }
 
@@ -376,11 +704,15 @@ public class AdhocNotificationJob : IJob
                 .SetProperty(n => n.UpdatedAt, now));
     }
 
+    /// <summary>
+    /// A Pending row whose NextAttemptAt is more than <see cref="StaleAfter"/> past (waiting for a credential, say). A
+    /// row held for quiet hours or the daily summary has a future NextAttemptAt, so it never goes stale.
+    /// </summary>
     private static Task SkipStaleRowsAsync(BackendConfigurationPnDbContext db, DateTime now)
     {
         var staleBefore = now - StaleAfter;
         return db.AdhocNotifications
-            .Where(n => n.Status == AdhocNotificationStatus.Pending && n.CreatedAt < staleBefore)
+            .Where(n => n.Status == AdhocNotificationStatus.Pending && n.NextAttemptAt < staleBefore)
             .ExecuteUpdateAsync(s => s
                 .SetProperty(n => n.Status, AdhocNotificationStatus.Skipped)
                 .SetProperty(n => n.LastError, "stale")

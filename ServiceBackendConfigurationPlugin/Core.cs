@@ -303,7 +303,17 @@ public class Core : ISdkEventHandler
                 _container.Register(Component.For<IAdhocReminderSender>().ImplementedBy<FirebaseAdhocReminderSender>());
                 _container.Register(Component.For<IAdhocGroupMembers>()
                     .Instance(new SdkAdhocGroupMembers(_sdkCore)));
+                _container.Register(Component.For<IAdhocSiteLanguages>()
+                    .Instance(new SdkAdhocSiteLanguages(_sdkCore)));
                 _container.Register(Component.For<AdhocReminderJob>());
+                _container.Register(Component.For<AdhocOverdueScanner>());
+                // Leader e-mail (phase 4): the tenant's SendGrid key, as the chemical digest reads it.
+                _container.Register(Component.For<IAdhocEmailSender>().Instance(new SendGridAdhocEmailSender(
+                    () => _baseDbContext.ConfigurationValues
+                        .Where(x => x.Id == SendGridChemicalEmailSender.SendGridKeyId)
+                        .Select(x => x.Value)
+                        .FirstOrDefault(),
+                    SendGridAdhocEmailSender.SendWithSendGridAsync)));
                 _container.Register(Component.For<AdhocNotificationJob>());
                 _container.Register(Component.For<TailBiteDailyJob>());
                 _container.Register(Component.For<DriveChannelRenewalJob>());

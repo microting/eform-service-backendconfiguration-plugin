@@ -61,10 +61,12 @@ public class AdhocNotificationJobTests
     public async Task ResetAsync()
     {
         _sender = new FakeAdhocReminderSender();
-        _clock = new AdhocTestClock { UtcNow = DateTimeOffset.UtcNow };
+        // 11:00 in Copenhagen: outside the default quiet hours (21:00-07:00), whatever time the test runs.
+        _clock = new AdhocTestClock { UtcNow = new DateTimeOffset(2026, 12, 10, 10, 0, 0, TimeSpan.Zero) };
 
         await using var db = DbHelper.GetDbContext();
         await db.AdhocNotifications.ExecuteDeleteAsync();
+        await db.UserNotificationPreferences.ExecuteDeleteAsync();
         await db.DeviceTokenVersions.ExecuteDeleteAsync();
         await db.DeviceTokens.ExecuteDeleteAsync();
         await db.PluginConfigurationValues.Where(x => x.Name == AdhocReminderJob.ServiceAccountJsonKey)
@@ -272,8 +274,8 @@ public class AdhocNotificationJobTests
         // Two service instances (pods) tick at the same moment; the process-local gate does not span them.
         var other = new FakeAdhocReminderSender();
         await Task.WhenAll(
-            Task.Run(() => new AdhocNotificationJob(DbHelper, _sender, _clock).TickAsync()),
-            Task.Run(() => new AdhocNotificationJob(DbHelper, other, _clock).TickAsync()));
+            Task.Run(() => AdhocJobs.Notification(DbHelper, _sender, _clock).TickAsync()),
+            Task.Run(() => AdhocJobs.Notification(DbHelper, other, _clock).TickAsync()));
 
         Assert.That(_sender.Sent.Count + other.Sent.Count, Is.EqualTo(ids.Length), "every row once, none twice");
         await using var db = DbHelper.GetDbContext();
@@ -312,6 +314,10 @@ public class AdhocNotificationJobTests
         Assert.That(AdhocNotificationJob.Kind(AdhocNotificationType.Resent), Is.EqualTo("resent"));
         Assert.That(AdhocNotificationJob.Kind(AdhocNotificationType.CompletedToCreator),
             Is.EqualTo("completedToCreator"));
+        Assert.That(AdhocNotificationJob.Kind(AdhocNotificationType.SubmittedToLeaders),
+            Is.EqualTo("submittedToLeaders"));
+        Assert.That(AdhocNotificationJob.Kind(AdhocNotificationType.Comment), Is.EqualTo("comment"));
+        Assert.That(AdhocNotificationJob.Kind(AdhocNotificationType.Overdue), Is.EqualTo("overdue"));
     }
 
     /// <summary>Core.cs resolves the job from Windsor on every one-minute tick, as it does the reminder job.</summary>
@@ -323,6 +329,10 @@ public class AdhocNotificationJobTests
             Component.For<BackendConfigurationDbContextHelper>().Instance(new BackendConfigurationDbContextHelper("Server=unused")),
             Component.For<ChemicalDbContextHelper>().Instance(new ChemicalDbContextHelper("Server=unused")),
             Component.For<IAdhocReminderSender>().ImplementedBy<FirebaseAdhocReminderSender>(),
+            Component.For<IAdhocGroupMembers>().Instance(new FakeAdhocGroupMembers()),
+            Component.For<IAdhocSiteLanguages>().Instance(new FakeAdhocSiteLanguages()),
+            Component.For<IAdhocEmailSender>().Instance(new FakeAdhocEmailSender()),
+            Component.For<AdhocOverdueScanner>(),
             Component.For<AdhocNotificationJob>());
         container.Install(new ChemicalJobsInstaller(
             () => throw new InvalidOperationException("not opened while resolving"),
@@ -340,7 +350,7 @@ public class AdhocNotificationJobTests
             _clock.UtcNow = at.Value;
         }
 
-        return new AdhocNotificationJob(DbHelper, _sender, _clock).ExecuteInner();
+        return AdhocJobs.Notification(DbHelper, _sender, _clock).ExecuteInner();
     }
 
     private async Task<int> RowAsync(AdhocNotificationType type = AdhocNotificationType.Assigned,
