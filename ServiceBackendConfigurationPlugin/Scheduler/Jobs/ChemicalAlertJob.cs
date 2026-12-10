@@ -12,6 +12,7 @@ using Microting.EformBackendConfigurationBase.Infrastructure.Helpers;
 using Sentry;
 using ServiceBackendConfigurationPlugin.Infrastructure.Chemicals;
 using ServiceBackendConfigurationPlugin.Infrastructure.Helpers;
+using ServiceBackendConfigurationPlugin.Infrastructure.SendLog;
 
 namespace ServiceBackendConfigurationPlugin.Scheduler.Jobs;
 
@@ -40,7 +41,8 @@ public class ChemicalAlertJob(
     ChemicalDbContextHelper chemicalDbContextHelper,
     IChemicalSdkDirectory sdkDirectory,
     IChemicalPushSender pushSender,
-    TimeProvider time) : IJob
+    TimeProvider time,
+    INotificationSendLog sendLog = null) : IJob
 {
     public const string FeatureFlagKey = "BackendConfigurationSettings:ChemistryAlertPushEnabled";
 
@@ -54,6 +56,8 @@ public class ChemicalAlertJob(
     public const string ChemistryAppId = "chemistry";
 
     public const int RunHourUtc = 5;
+
+    private readonly BackgroundSendLog _sendLog = BackgroundSendLog.For(sendLog);
 
     // "Log once + skip" latch for a missing credential; resets when it appears.
     private static bool _missingCredentialsLogged;
@@ -213,7 +217,16 @@ public class ChemicalAlertJob(
             }
         }
 
-        await PruneSuspectTokensAsync(db, run);
+        try
+        {
+            await PruneSuspectTokensAsync(db, run);
+        }
+        finally
+        {
+            // Send log: written after the prune, so the suspect tokens pruned run-wide are marked too.
+            NotificationDispatchSet.RecordAll(_sendLog, run.Dispatches);
+        }
+
         return true;
     }
 
@@ -251,6 +264,33 @@ public class ChemicalAlertJob(
         public HashSet<int> DeliveredTokenIds { get; } = [];
 
         public List<int> SuspectProperties { get; } = [];
+
+        /// <summary>The send log's dispatches of every property's send, recorded at the end of the run.</summary>
+        public List<NotificationDispatchSet> Dispatches { get; } = [];
+    }
+
+    /// <summary>The send log's error code of a chemistry push outcome.</summary>
+    internal static string SendLogErrorCode(ChemicalPushOutcome outcome) => outcome switch
+    {
+        ChemicalPushOutcome.DeadToken => "unregistered",
+        ChemicalPushOutcome.InvalidArgument => "invalid-argument",
+        ChemicalPushOutcome.SenderIdMismatch => "sender-id-mismatch",
+        _ => "transient"
+    };
+
+    /// <summary>
+    /// The send log's dispatches of one property's send: one per recipient site and message slot. Up to
+    /// <see cref="ChemicalPushMessages.MaxIndividualAlertsPerProperty"/> alerts are one ChemicalAlert slot
+    /// each; more are one ChemicalAlertSummary.
+    /// </summary>
+    internal static NotificationDispatchSet SendLogDispatches(
+        int propertyId, int alertCount, IEnumerable<int> siteIds, IEnumerable<DeviceToken> tokens)
+    {
+        var summary = alertCount > ChemicalPushMessages.MaxIndividualAlertsPerProperty;
+        var kind = summary ? NotificationDispatchKind.ChemicalAlertSummary : NotificationDispatchKind.ChemicalAlert;
+        return new NotificationDispatchSet(siteIds, tokens, summary ? 1 : alertCount, (site, _) =>
+            new NotificationDispatchSubject(kind, NotificationSender.ServiceContainer, ChemistryAppId, site,
+                PropertyId: propertyId));
     }
 
     private async Task SendForPropertyAsync(
@@ -260,6 +300,8 @@ public class ChemicalAlertJob(
         var propertyName = await db.Properties.Where(p => p.Id == propertyId).Select(p => p.Name).SingleAsync();
         var siteIds = await SelectRecipientSiteIds(db.ChemicalWorkerPermissions, db.PropertyWorkers, propertyId).ToListAsync();
         List<DeviceToken> tokens = siteIds.Count == 0 ? [] : await SelectRecipientTokens(db.DeviceTokens, siteIds).ToListAsync();
+        var dispatches = SendLogDispatches(propertyId, alerts.Count, siteIds, tokens);
+        run.Dispatches.Add(dispatches);
 
         if (tokens.Count > 0)
         {
@@ -267,9 +309,13 @@ public class ChemicalAlertJob(
             var sends = tokens
                 .SelectMany(token => ChemicalPushMessages
                     .Compose(propertyId, propertyName, alerts, languages.GetValueOrDefault(token.SdkSiteId), customerNo)
-                    .Select(content => (Token: token, Message: ChemicalPushMessages.ToFcmMessage(content, token.FcmToken))))
+                    .Select((content, slot) =>
+                        (Token: token, Slot: slot, Message: ChemicalPushMessages.ToFcmMessage(content, token.FcmToken))))
                 .ToList();
-            var outcomes = await pushSender.SendAsync(serviceAccountJson, sends.Select(s => s.Message).ToList());
+            // A whole-send failure leaves every message unanswered in the send log.
+            var outcomes = await dispatches.CallAsync(
+                () => pushSender.SendAsync(serviceAccountJson, sends.Select(s => s.Message).ToList()),
+                sends.Select(s => (s.Token, s.Slot)));
 
             var delivered = 0;
             var transientFailures = 0;
@@ -277,6 +323,15 @@ public class ChemicalAlertJob(
             var deadTokens = new HashSet<DeviceToken>();
             for (var i = 0; i < outcomes.Count; i++)
             {
+                if (outcomes[i] == ChemicalPushOutcome.Delivered)
+                {
+                    dispatches.Accepted(sends[i].Token, sends[i].Slot);
+                }
+                else
+                {
+                    dispatches.Failed(sends[i].Token, SendLogErrorCode(outcomes[i]), sends[i].Slot);
+                }
+
                 switch (outcomes[i])
                 {
                     case ChemicalPushOutcome.Delivered:
@@ -304,6 +359,7 @@ public class ChemicalAlertJob(
             {
                 Console.WriteLine($"info: ChemicalAlertJob - soft-deleting dead device token {token.Id} (site {token.SdkSiteId})");
                 await token.Delete(db);
+                dispatches.Pruned(token);
             }
 
             if (delivered == 0 && (transientFailures > 0 || suspects > 0))
@@ -375,6 +431,10 @@ public class ChemicalAlertJob(
         {
             Console.WriteLine($"info: ChemicalAlertJob - soft-deleting rejected device token {token.Id} (site {token.SdkSiteId})");
             await token.Delete(db);
+            foreach (var dispatches in run.Dispatches)
+            {
+                dispatches.Pruned(token);
+            }
         }
     }
 
