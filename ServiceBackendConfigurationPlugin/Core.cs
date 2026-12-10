@@ -32,9 +32,11 @@ using Microting.eForm.Infrastructure.Models;
 using Microting.EformAngularFrontendBase.Infrastructure.Data;
 using Microting.EformAngularFrontendBase.Infrastructure.Data.Factories;
 using Microting.EformBackendConfigurationBase.Infrastructure.Enum;
+using Microting.EformBackendConfigurationBase.Infrastructure.Helpers;
 using Microting.eFormCaseTemplateBase.Infrastructure.Data.Factories;
 using QuestPDF.Infrastructure;
 using Sentry;
+using ServiceBackendConfigurationPlugin.Infrastructure.SendLog;
 using ServiceBackendConfigurationPlugin.Infrastructure.TaskReminders;
 using ServiceBackendConfigurationPlugin.Resources;
 using ServiceBackendConfigurationPlugin.Scheduler.Jobs;
@@ -81,6 +83,7 @@ public class Core : ISdkEventHandler
     private Timer _scheduleTimer;
     private Timer _driveScheduleTimer;
     private TaskReminderDeliveryLoop _taskReminderLoop;
+    private NotificationSendLogPurge _sendLogPurge;
     private ItemsPlanningPnDbContext _itemsPlanningDbContext;
     private BackendConfigurationDbContextHelper _backendConfigurationBackendConfigurationDbContextHelper;
     private ItemsPlanningDbContextHelper _itemsPlanningDbContextHelper;
@@ -281,8 +284,17 @@ public class Core : ISdkEventHandler
 
                 // CheckComplianceIntegrity(connectionString, itemsPlanningConnectionString);
 
+                // Push-notification send log: one writer for every FCM sender in this process. Its own
+                // short-lived contexts (no interceptors); writes run in the background (at most a few at a
+                // time, the rest dropped and reported), so it never delays or fails a send. Failures go to
+                // the console and Sentry.
+                var sendLog = new BackgroundSendLog(
+                    new NotificationSendLog(new NotificationLogContextFactory(connectionString), ReportSendLogError),
+                    ReportSendLogError).AsSendLog();
+
                 _container = new WindsorContainer();
                 _container.Register(Component.For<IWindsorContainer>().Instance(_container));
+                _container.Register(Component.For<INotificationSendLog>().Instance(sendLog));
                 _container.Register(Component.For<BackendConfigurationDbContextHelper>()
                     .Instance(_backendConfigurationBackendConfigurationDbContextHelper));
                 // One writer per process: it owns the once-per-hour failure warning of the live-update feed.
@@ -319,9 +331,14 @@ public class Core : ISdkEventHandler
 
                 // Task reminders (package 12): the web host plans them into TaskNotifications, this
                 // loop sends them every 2 s. Self-contained: its own contexts and timer; it never throws.
+                var taskReminderContexts = new TaskReminderContextSource(connectionString);
                 _taskReminderLoop = new TaskReminderDeliveryLoop(
-                    new TaskReminderContextSource(connectionString).CreateAsync, new FirebaseTaskReminderSender());
+                    taskReminderContexts.CreateAsync, new FirebaseTaskReminderSender(), sendLog: sendLog);
                 _taskReminderLoop.Start();
+
+                // The send log's one-year retention: its own hourly timer, never in the reminder tick.
+                _sendLogPurge = new NotificationSendLogPurge(taskReminderContexts.CreateAsync);
+                _sendLogPurge.Start();
                 //ReplaceCreateTask(connectionString, sdkConnectionString).GetAwaiter().GetResult();
             }
 
@@ -338,6 +355,13 @@ public class Core : ISdkEventHandler
         }
     }
 
+    /// <summary>The send log's error hook: console and Sentry (never the payload or a token).</summary>
+    private static void ReportSendLogError(Exception exception, string message)
+    {
+        Console.WriteLine($"warn: {message} ({exception.GetType().Name})");
+        SentrySdk.CaptureException(exception, scope => scope.SetExtra("sendLog", message));
+    }
+
     public bool Stop(bool shutdownReallyFast)
     {
         if (_coreAvailable && !_coreStatChanging)
@@ -347,6 +371,8 @@ public class Core : ISdkEventHandler
             _coreAvailable = false;
 
             _taskReminderLoop?.Stop(TimeSpan.FromSeconds(10));
+            _sendLogPurge?.Dispose();
+            _sendLogPurge = null;
 
             while (_coreThreadRunning)
             {

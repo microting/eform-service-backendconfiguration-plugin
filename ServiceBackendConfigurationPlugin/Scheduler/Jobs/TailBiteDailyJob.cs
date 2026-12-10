@@ -32,8 +32,11 @@ using Microsoft.EntityFrameworkCore;
 using Microting.eForm.Infrastructure.Constants;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities;
+using Microting.EformBackendConfigurationBase.Infrastructure.Enum;
+using Microting.EformBackendConfigurationBase.Infrastructure.Helpers;
 using Sentry;
 using ServiceBackendConfigurationPlugin.Infrastructure.Helpers;
+using ServiceBackendConfigurationPlugin.Infrastructure.SendLog;
 
 namespace ServiceBackendConfigurationPlugin.Scheduler.Jobs;
 
@@ -65,10 +68,13 @@ public class TailBiteDailyJob : IJob
     private static bool _missingCredentialsLogged;
 
     private readonly BackendConfigurationDbContextHelper _dbContextHelper;
+    private readonly BackgroundSendLog _sendLog;
 
-    public TailBiteDailyJob(BackendConfigurationDbContextHelper dbContextHelper)
+    /// <param name="sendLog">The push-notification send log; null logs nothing.</param>
+    public TailBiteDailyJob(BackendConfigurationDbContextHelper dbContextHelper, INotificationSendLog sendLog = null)
     {
         _dbContextHelper = dbContextHelper;
+        _sendLog = BackgroundSendLog.For(sendLog);
     }
 
     public async Task Execute()
@@ -153,11 +159,14 @@ public class TailBiteDailyJob : IJob
 
         var messaging = EnsureHalebidMessaging(serviceAccountJson);
 
+        // Send log: collected per reminder, written once every reminder's marker is saved (a slow log
+        // never holds a send or a marker back); a send that threw is still logged.
+        var dispatches = new List<NotificationDispatchSet>();
         foreach (var reminder in reminders)
         {
             try
             {
-                await SendReminder(db, messaging, reminder);
+                await SendReminder(db, messaging, reminder, dispatches);
             }
             catch (Exception e)
             {
@@ -166,10 +175,13 @@ public class TailBiteDailyJob : IJob
                 SentrySdk.CaptureException(e);
             }
         }
+
+        NotificationDispatchSet.RecordAll(_sendLog, dispatches);
     }
 
     private static async Task SendReminder(
-        BackendConfigurationPnDbContext db, FirebaseMessaging messaging, TailBiteReminder reminder)
+        BackendConfigurationPnDbContext db, FirebaseMessaging messaging, TailBiteReminder reminder,
+        List<NotificationDispatchSet> sendLog)
     {
         var recipients = reminder.RecipientSiteIds.ToList();
 
@@ -177,10 +189,18 @@ public class TailBiteDailyJob : IJob
             ? new List<DeviceToken>()
             : await SelectRecipientTokens(db.DeviceTokens, recipients).ToListAsync();
 
+        // Send log: one dispatch per recipient site (DeviceCount 0 for a site without a device). The
+        // reminder runs once a day, so a zero-device dispatch is logged at most daily anyway.
+        var dispatches = new NotificationDispatchSet(recipients, devices, site => new NotificationDispatchSubject(
+            NotificationDispatchKind.TailBiteDailyReminder, NotificationSender.ServiceContainer, HalebidAppId, site,
+            PropertyId: reminder.PropertyId));
+        sendLog.Add(dispatches);
+
         // No halebid registrations among the recipients: nothing is sent, yet the
         // action is still marked below. The reminder is consumed for today and the
         // action stays due, so it is tried again tomorrow.
-        var outcome = await SendAndProcessBatchAsync(db, messaging, reminder, BuildFcmMessages(reminder, devices), devices);
+        var outcome = await SendAndProcessBatchAsync(
+            db, messaging, reminder, BuildFcmMessages(reminder, devices), devices, dispatches);
 
         if (outcome.SystemicFault || (outcome.TransientFailures > 0 && outcome.Delivered == 0))
         {
@@ -271,7 +291,7 @@ public class TailBiteDailyJob : IJob
 
     private static async Task<SendOutcome> SendAndProcessBatchAsync(
         BackendConfigurationPnDbContext db, FirebaseMessaging messaging, TailBiteReminder reminder,
-        List<Message> messages, List<DeviceToken> devices)
+        List<Message> messages, List<DeviceToken> devices, NotificationDispatchSet dispatches)
     {
         var delivered = 0;
         var transientFailures = 0;
@@ -280,7 +300,7 @@ public class TailBiteDailyJob : IJob
         for (var offset = 0; offset < messages.Count; offset += FcmBatchLimit)
         {
             var chunk = messages.Skip(offset).Take(FcmBatchLimit).ToList();
-            var batch = await messaging.SendEachAsync(chunk);
+            var batch = await dispatches.CallAsync(() => messaging.SendEachAsync(chunk), devices.Skip(offset));
 
             var outcomes = batch.Responses
                 .Select(x => x.IsSuccess ? null : x.Exception?.MessagingErrorCode)
@@ -294,6 +314,7 @@ public class TailBiteDailyJob : IJob
                 Console.WriteLine($"fail: {fault}");
                 SentrySdk.CaptureMessage(fault, SentryLevel.Error);
                 systemicFault = true;
+                dispatches.FailedAll(devices, offset, outcomes);
                 continue;
             }
 
@@ -302,12 +323,15 @@ public class TailBiteDailyJob : IJob
                 if (batch.Responses[i].IsSuccess)
                 {
                     delivered++;
+                    dispatches.Accepted(devices[offset + i]);
                     continue;
                 }
 
+                dispatches.Failed(devices[offset + i], FcmErrorCode.Of(outcomes[i]));
                 if (outcomes[i] is MessagingErrorCode.Unregistered or MessagingErrorCode.InvalidArgument)
                 {
                     await devices[offset + i].Delete(db);
+                    dispatches.Pruned(devices[offset + i]);
                 }
                 else
                 {

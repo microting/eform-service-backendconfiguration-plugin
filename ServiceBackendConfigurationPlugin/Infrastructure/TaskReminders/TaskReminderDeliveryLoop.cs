@@ -101,13 +101,14 @@ public sealed class TaskReminderDeliveryLoop : IDisposable
         Func<CancellationToken, Task<BackendConfigurationPnDbContext>> createContext,
         ITaskReminderSender sender,
         Func<DateTime> utcNow = null,
-        Action<string> log = null)
+        Action<string> log = null,
+        INotificationSendLog sendLog = null)
     {
         _createContext = createContext ?? throw new ArgumentNullException(nameof(createContext));
         _sender = sender ?? throw new ArgumentNullException(nameof(sender));
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
         _log = log ?? Console.WriteLine;
-        _deliverer = new TaskReminderDeliverer(createContext, sender, _utcNow, _log);
+        _deliverer = new TaskReminderDeliverer(createContext, sender, _utcNow, _log, sendLog);
     }
 
     /// <summary>Ticks that found the previous one still running.</summary>
