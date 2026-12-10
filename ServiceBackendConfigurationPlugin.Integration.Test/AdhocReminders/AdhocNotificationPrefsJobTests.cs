@@ -45,8 +45,10 @@ public class AdhocNotificationPrefsJobTests : AdhocOutboxTestBase
     public Task TokenForSite() => TokenAsync();
 
     [Test]
-    public async Task NoPrefsRow_At2200_IsHeldTill0700_ThenSentOnce()
+    public async Task StoredDefaultsRow_At2200_IsHeldTill0700_ThenSentOnce()
     {
+        // A worker who uses the new app's settings has a row; with the defaults, quiet hours are 21:00-07:00.
+        await PrefsAsync(_ => { });
         Clock.UtcNow = At2200;
         var id = await PushRowAsync();
 
@@ -63,6 +65,39 @@ public class AdhocNotificationPrefsJobTests : AdhocOutboxTestBase
         await TickAsync(new DateTimeOffset(Next0700).AddMinutes(1));
         Assert.That(Sender.Sent, Has.Count.EqualTo(1), "sent once when the window ends");
         Assert.That((await ReloadAsync(id)).Status, Is.EqualTo(AdhocNotificationStatus.Sent));
+    }
+
+    /// <summary>Owner decision 2026-12-10: a worker without a stored row (old app) keeps today's behaviour.</summary>
+    [TestCase(AdhocNotificationType.Assigned)]
+    [TestCase(AdhocNotificationType.Resent)]
+    [TestCase(AdhocNotificationType.CompletedToCreator)]
+    [TestCase(AdhocNotificationType.Comment)]
+    public async Task NoPrefsRow_At2200_IsSentAtOnce(AdhocNotificationType type)
+    {
+        Clock.UtcNow = At2200;
+        var id = await PushRowAsync(type);
+
+        await TickAsync();
+
+        Assert.That(Sender.Sent, Has.Count.EqualTo(1));
+        Assert.That((await ReloadAsync(id)).Status, Is.EqualTo(AdhocNotificationStatus.Sent));
+    }
+
+    [Test]
+    public async Task RemovedPrefsRow_CountsAsNoRow()
+    {
+        await PrefsAsync(_ => { });
+        await using (var db = DbHelper.GetDbContext())
+        {
+            await db.UserNotificationPreferences.ExecuteUpdateAsync(s => s.SetProperty(p => p.WorkflowState, "removed"));
+        }
+
+        Clock.UtcNow = At2200;
+        await PushRowAsync();
+
+        await TickAsync();
+
+        Assert.That(Sender.Sent, Has.Count.EqualTo(1));
     }
 
     [Test]
@@ -177,6 +212,7 @@ public class AdhocNotificationPrefsJobTests : AdhocOutboxTestBase
     [Test]
     public async Task Held_DoesNotCountAnAttempt()
     {
+        await PrefsAsync(_ => { });
         Clock.UtcNow = At2200;
         var id = await PushRowAsync();
 

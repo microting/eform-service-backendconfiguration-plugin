@@ -90,9 +90,11 @@ public sealed class AdhocOverdueScanner(IAdhocGroupMembers groups, IAdhocSiteLan
                 continue;
             }
 
+            // Timed: the deadline instant. Date-only: the first local morning after the day ends.
             var notifyAt = task.DeadlineTimeMinutes is { } minutes
                 ? AdhocDeadline.EffectiveUtc(date, minutes, zone)
-                : AdhocDeadline.EffectiveUtc(date.AddDays(1), morning, zone);
+                : AdhocLocalTime.NextLocalOccurrenceUtc(
+                    AdhocDeadline.EffectiveUtc(date, AdhocLocalTime.EndOfDayMinutes, zone), zone, morning);
             if (nowUtc < notifyAt || nowUtc >= notifyAt + CatchUp)
             {
                 continue;
@@ -113,15 +115,11 @@ public sealed class AdhocOverdueScanner(IAdhocGroupMembers groups, IAdhocSiteLan
             return 0;
         }
 
-        var stamp = date.ToDateTime(TimeOnly.FromTimeSpan(TimeSpan.FromMinutes(task.DeadlineTimeMinutes ?? 23 * 60 + 59)))
+        var minutes = task.DeadlineTimeMinutes ?? AdhocLocalTime.EndOfDayMinutes;
+        var stamp = date.ToDateTime(TimeOnly.FromTimeSpan(TimeSpan.FromMinutes(minutes)))
             .ToString("yyyyMMddHHmm", CultureInfo.InvariantCulture);
         var keys = sites.ToDictionary(site => $"{(int)AdhocNotificationType.Overdue}:{task.Id}:s{site}:d{stamp}");
-        var keyList = keys.Keys.ToList();
-        var existing = (await db.AdhocNotifications.AsNoTracking()
-                .Where(n => keyList.Contains(n.DedupeKey))
-                .Select(n => n.DedupeKey)
-                .ToListAsync())
-            .ToHashSet();
+        var existing = await ExistingKeysAsync(db, keys.Keys);
         var missing = keys.Where(k => !existing.Contains(k.Key)).ToList();
         if (missing.Count == 0)
         {
@@ -162,6 +160,18 @@ public sealed class AdhocOverdueScanner(IAdhocGroupMembers groups, IAdhocSiteLan
         return written;
     }
 
+    /// <summary>The keys of <paramref name="keys"/> already in the outbox (removed rows included).</summary>
+    private static async Task<HashSet<string>> ExistingKeysAsync(BackendConfigurationPnDbContext db,
+        IEnumerable<string> keys)
+    {
+        var keyList = keys.ToList();
+        return (await db.AdhocNotifications.AsNoTracking()
+                .Where(n => keyList.Contains(n.DedupeKey))
+                .Select(n => n.DedupeKey)
+                .ToListAsync())
+            .ToHashSet();
+    }
+
     private static async Task<bool> FlagAsync(BackendConfigurationPnDbContext db, string name)
     {
         var value = await ValueAsync(db, name);
@@ -170,7 +180,7 @@ public sealed class AdhocOverdueScanner(IAdhocGroupMembers groups, IAdhocSiteLan
 
     private static async Task<int> MorningMinutesAsync(BackendConfigurationPnDbContext db) =>
         int.TryParse((await ValueAsync(db, OverdueMorningMinutesKey))?.Trim(), out var minutes)
-        && minutes is >= 0 and < 24 * 60
+        && minutes is >= 0 and < AdhocLocalTime.MinutesPerDay
             ? minutes
             : DefaultMorningMinutes;
 

@@ -202,6 +202,7 @@ public abstract class AdhocOutboxTestBase
         await using var db = DbHelper.GetDbContext();
         object payload = summary
             ? new { mode = "summary", to, subject = "Adhoc: {n} opgaver venter på fordeling",
+                subjectOne = "Adhoc: 1 opgave venter på fordeling",
                 line = line ?? "Lækage i stald 3 (sendt ind af Jane Doe)" }
             : new { mode = "event", to, title = "Jane Doe har sendt en opgave ind",
                 body = "Lækage i stald 3\n\nOpgaven venter i Adhoc under \"Til fordeling\"." };

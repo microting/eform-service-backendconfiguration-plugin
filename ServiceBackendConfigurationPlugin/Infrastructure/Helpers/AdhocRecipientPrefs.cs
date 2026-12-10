@@ -29,7 +29,6 @@ using Microsoft.EntityFrameworkCore;
 using Microting.eForm.Infrastructure.Constants;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities;
-using Microting.EformBackendConfigurationBase.Infrastructure.Helpers;
 using ServiceBackendConfigurationPlugin.Scheduler.Jobs;
 
 namespace ServiceBackendConfigurationPlugin.Infrastructure.Helpers;
@@ -37,20 +36,25 @@ namespace ServiceBackendConfigurationPlugin.Infrastructure.Helpers;
 /// <summary>Each push recipient's own preferences, set from the Adhoc app (SetUserPrefs, app_id "adhoc").</summary>
 public static class AdhocRecipientPrefs
 {
-    /// <summary>The (site, "adhoc") rows of <paramref name="siteIds"/>; a missing or removed row is the base defaults.</summary>
+    /// <summary>
+    /// The stored, live (site, "adhoc") rows of <paramref name="siteIds"/>. A site without one is missing: it has not
+    /// used the new app's settings, so it keeps today's behaviour (owner decision 2026-12-10: no quiet hours; the
+    /// categories default to on).
+    /// </summary>
     public static async Task<Dictionary<int, UserNotificationPreference>> LoadAsync(BackendConfigurationPnDbContext db,
         IReadOnlyCollection<int> siteIds)
     {
         var ids = siteIds.Distinct().ToList();
-        var stored = ids.Count == 0
-            ? []
-            : await db.UserNotificationPreferences.AsNoTracking()
+        if (ids.Count == 0)
+        {
+            return [];
+        }
+
+        return (await db.UserNotificationPreferences.AsNoTracking()
                 .Where(p => p.SdkSiteId != null && ids.Contains(p.SdkSiteId.Value)
                             && p.AppId == AdhocReminderJob.AdhocAppId
                             && p.WorkflowState != Constants.WorkflowStates.Removed)
-                .ToListAsync();
-        var bySite = stored.ToDictionary(p => p.SdkSiteId!.Value);
-        return ids.ToDictionary(site => site,
-            site => bySite.GetValueOrDefault(site) ?? UserNotificationPreferenceDefaults.ForSite(site, AdhocReminderJob.AdhocAppId));
+                .ToListAsync())
+            .ToDictionary(p => p.SdkSiteId!.Value);
     }
 }

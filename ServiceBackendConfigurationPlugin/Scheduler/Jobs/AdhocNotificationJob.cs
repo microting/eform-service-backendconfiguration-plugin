@@ -79,9 +79,27 @@ public class AdhocNotificationJob : IJob
     /// <summary>How long a claimed row is held: a tick that dies after sending leaves it for this long.</summary>
     internal static readonly TimeSpan Lease = TimeSpan.FromMinutes(10);
 
+    /// <summary>The synthetic address of a phone-only login (O-5); never mailed.</summary>
+    internal const string PhoneOnlyAddressDomain = "@phone.invalid";
+
+    /// <summary>Payload mode of a daily-summary e-mail row (the plugin's AdhocNotificationOutbox).</summary>
+    private const string SummaryMode = "summary";
+
+    /// <summary>How the summary mode appears in the stored payload JSON, to select summary rows in SQL.</summary>
+    private const string SummaryModeJson = "\"mode\":\"summary\"";
+
+    private static readonly JsonSerializerOptions PayloadJson = new(JsonSerializerDefaults.Web);
+
     private const string AndroidChannelId = "high_importance_channel";
     private const int FcmBatchLimit = 500;
     private const int LastErrorLength = 500;
+
+    /// <summary>"jane.doe@example.org" → "j***@example.org": logs never carry the full address.</summary>
+    internal static string Mask(string address)
+    {
+        var at = address?.IndexOf('@') ?? -1;
+        return at <= 0 ? "***" : $"{address![0]}***{address[at..]}";
+    }
 
     /// <summary>One tick at a time per process: a slow tick makes the next ones return at once.</summary>
     private static readonly SemaphoreSlim Gate = new(1, 1);
@@ -158,17 +176,20 @@ public class AdhocNotificationJob : IJob
         await SkipStaleRowsAsync(db, now);
         await _overdue.ScanAsync(db, now);
 
-        var rows = await db.AdhocNotifications.AsNoTracking()
-            .Where(n => n.Status == AdhocNotificationStatus.Pending && n.NextAttemptAt <= now)
+        var due = db.AdhocNotifications.AsNoTracking()
+            .Where(n => n.Status == AdhocNotificationStatus.Pending && n.NextAttemptAt <= now);
+        // Every due summary row, outside the batch limit, so one address always gets one mail.
+        var summaries = await due
+            .Where(n => n.Channel == AdhocNotificationChannel.Email && n.PayloadJson.Contains(SummaryModeJson))
+            .OrderBy(n => n.Id)
+            .ToListAsync();
+        var rows = await due
+            .Where(n => !(n.Channel == AdhocNotificationChannel.Email && n.PayloadJson.Contains(SummaryModeJson)))
             .OrderBy(n => n.Id)
             .Take(BatchSize)
             .ToListAsync();
-        if (rows.Count == 0)
-        {
-            return;
-        }
 
-        var emails = rows.Where(r => r.Channel == AdhocNotificationChannel.Email).ToList();
+        var emails = rows.Where(r => r.Channel == AdhocNotificationChannel.Email).Concat(summaries).ToList();
         if (emails.Count > 0)
         {
             await SendEmailsAsync(db, emails, now);
@@ -205,15 +226,7 @@ public class AdhocNotificationJob : IJob
         var prefs = await AdhocRecipientPrefs.LoadAsync(db,
             rows.Where(r => r.RecipientSiteId != null).Select(r => r.RecipientSiteId!.Value).ToList());
         var zone = await AdhocTimeZone.ResolveAsync(db);
-        var overdueTaskIds = rows.Where(r => r.Type == AdhocNotificationType.Overdue).Select(r => r.AdhocTaskId)
-            .Distinct().ToList();
-        var openTaskIds = overdueTaskIds.Count == 0
-            ? []
-            : (await db.AdhocTasks.AsNoTracking()
-                .Where(t => overdueTaskIds.Contains(t.Id) && t.WorkflowState != Constants.WorkflowStates.Removed
-                            && (t.Status == AdhocTaskStatus.New || t.Status == AdhocTaskStatus.InProgress))
-                .Select(t => t.Id)
-                .ToListAsync()).ToHashSet();
+        var openTaskIds = await LoadOpenOverdueTaskIdsAsync(db, rows);
 
         foreach (var row in rows)
         {
@@ -225,18 +238,13 @@ public class AdhocNotificationJob : IJob
 
             try
             {
-                var recipientPrefs = row.RecipientSiteId is { } site ? prefs.GetValueOrDefault(site) : null;
-                if (row.Type == AdhocNotificationType.Overdue && !openTaskIds.Contains(row.AdhocTaskId))
+                var stored = row.RecipientSiteId is { } site ? prefs.GetValueOrDefault(site) : null;
+                var decision = Decide(row, stored, openTaskIds, zone, now);
+                if (decision.SkipReason != null)
                 {
-                    await SkipAsync(db, claim, "task closed", now);
+                    await SkipAsync(db, claim, decision.SkipReason, now);
                 }
-                else if (recipientPrefs != null && !UserNotificationPreferenceDefaults.Allows(recipientPrefs, row.Type))
-                {
-                    await SkipAsync(db, claim, "muted by preferences", now);
-                }
-                else if (recipientPrefs is { QuietHoursEnabled: true }
-                         && AdhocQuietHours.DeferUntil(now, zone, recipientPrefs.QuietStartMinutes,
-                             recipientPrefs.QuietEndMinutes) is { } windowEnd)
+                else if (decision.HoldUntil is { } windowEnd)
                 {
                     // Held, not dropped: back to Pending until the window ends; no attempt is counted.
                     await SetStatusAsync(db, claim, AdhocNotificationStatus.Pending, claim.Attempts,
@@ -257,13 +265,64 @@ public class AdhocNotificationJob : IJob
         }
     }
 
+    /// <summary>What to do with a claimed push row: skip (with the reason), hold until an instant, or send (both null).</summary>
+    internal sealed record PushDecision(string SkipReason, DateTime? HoldUntil);
+
+    /// <summary>
+    /// A closed task's Overdue row is skipped ("task closed"); a category the recipient switched off is skipped ("muted
+    /// by preferences"); inside the recipient's quiet hours the row is held until the window ends. Quiet hours apply
+    /// only to a recipient with a stored row (<paramref name="stored"/>), i.e. who uses the new app's settings (owner
+    /// decision 2026-12-10); without one the categories are the defaults (all on) and the row is sent at once.
+    /// </summary>
+    internal static PushDecision Decide(AdhocNotification row, UserNotificationPreference stored,
+        IReadOnlySet<int> openOverdueTaskIds, TimeZoneInfo zone, DateTime now)
+    {
+        if (row.Type == AdhocNotificationType.Overdue && !openOverdueTaskIds.Contains(row.AdhocTaskId))
+        {
+            return new PushDecision("task closed", null);
+        }
+
+        if (stored != null && !UserNotificationPreferenceDefaults.Allows(stored, row.Type))
+        {
+            return new PushDecision("muted by preferences", null);
+        }
+
+        var holdUntil = stored is { QuietHoursEnabled: true }
+            ? AdhocQuietHours.DeferUntil(now, zone, stored.QuietStartMinutes, stored.QuietEndMinutes)
+            : null;
+        return new PushDecision(null, holdUntil);
+    }
+
+    /// <summary>The tasks of the batch's Overdue rows that are still live and New/InProgress.</summary>
+    private static async Task<HashSet<int>> LoadOpenOverdueTaskIdsAsync(BackendConfigurationPnDbContext db,
+        List<AdhocNotification> rows)
+    {
+        var taskIds = rows.Where(r => r.Type == AdhocNotificationType.Overdue).Select(r => r.AdhocTaskId)
+            .Distinct().ToList();
+        if (taskIds.Count == 0)
+        {
+            return [];
+        }
+
+        return (await db.AdhocTasks.AsNoTracking()
+                .Where(t => taskIds.Contains(t.Id) && t.WorkflowState != Constants.WorkflowStates.Removed
+                            && (t.Status == AdhocTaskStatus.New || t.Status == AdhocTaskStatus.InProgress))
+                .Select(t => t.Id)
+                .ToListAsync())
+            .ToHashSet();
+    }
+
     private static Task SkipAsync(BackendConfigurationPnDbContext db, Claim claim, string reason, DateTime now) =>
         SetStatusAsync(db, claim, AdhocNotificationStatus.Skipped, claim.Attempts, claim.LeasedUntil, null, reason, now);
 
     // ---------------------------------------------------------------- e-mail
 
-    /// <summary>The e-mail payload the plugin wrote: per event {mode, to, title, body}, summary {mode, to, subject, line}.</summary>
-    private sealed record EmailPayload(string Mode, string To, string Title, string Body, string Subject, string Line);
+    /// <summary>
+    /// The e-mail payload the plugin wrote: per event {mode, to, title, body}; summary {mode, to, subject, subjectOne,
+    /// line}, subject keeping {n} and subjectOne the subject for a single task.
+    /// </summary>
+    private sealed record EmailPayload(string Mode, string To, string Title, string Body, string Subject,
+        string SubjectOne, string Line);
 
     private async Task SendEmailsAsync(BackendConfigurationPnDbContext db, List<AdhocNotification> rows, DateTime now)
     {
@@ -287,12 +346,12 @@ public class AdhocNotificationJob : IJob
         }
     }
 
-    private const string SummaryMode = "summary";
-
     /// <summary>
     /// One address's due summary rows: all claimed together or not at all (so two instances never split one summary
     /// into two mails); lines of removed tasks dropped ("task removed"); the rest mailed as one e-mail whose subject is
-    /// the first row's template with {n} = the number of lines.
+    /// the first row's template with {n} = the number of lines, or its single-task subject for one line.
+    /// Delivery is at least once: a crash after SendGrid accepted the mail and before the Sent status is written leaves
+    /// the rows leased; once the lease runs out they are mailed again (the same for a per-event e-mail).
     /// </summary>
     private async Task SendSummaryAsync(BackendConfigurationPnDbContext db,
         List<(AdhocNotification Row, EmailPayload Payload)> group, string key, DateTime now)
@@ -329,9 +388,12 @@ public class AdhocNotificationJob : IJob
             return;
         }
 
-        var subject = (kept[0].Payload.Subject ?? "").Replace("{n}", kept.Count.ToString(CultureInfo.InvariantCulture));
+        var first = kept[0].Payload;
+        var subject = kept.Count == 1 && !string.IsNullOrEmpty(first.SubjectOne)
+            ? first.SubjectOne
+            : (first.Subject ?? "").Replace("{n}", kept.Count.ToString(CultureInfo.InvariantCulture));
         var text = string.Join("\n", kept.Select(k => k.Payload.Line));
-        await DeliverAsync(db, kept.Select(k => k.Claim).ToList(), key, kept[0].Payload.To, subject, text, now);
+        await DeliverAsync(db, kept.Select(k => k.Claim).ToList(), key, first.To, subject, text, now);
     }
 
     /// <summary>
@@ -374,9 +436,6 @@ public class AdhocNotificationJob : IJob
         }
     }
 
-    /// <summary>The synthetic address of a phone-only login (O-5); never mailed.</summary>
-    internal const string PhoneOnlyAddressDomain = "@phone.invalid";
-
     private static async Task ForEachAsync(IEnumerable<Claim> claims, Func<Claim, Task> write)
     {
         foreach (var claim in claims)
@@ -385,23 +444,8 @@ public class AdhocNotificationJob : IJob
         }
     }
 
-    /// <summary>"jane.doe@example.org" → "j***@example.org": logs never carry the full address.</summary>
-    internal static string Mask(string address)
-    {
-        var at = address?.IndexOf('@') ?? -1;
-        return at <= 0 ? "***" : $"{address![0]}***{address[at..]}";
-    }
-
-    private static EmailPayload ReadEmailPayload(string payloadJson)
-    {
-        using var json = JsonDocument.Parse(string.IsNullOrEmpty(payloadJson) ? "{}" : payloadJson);
-        string Field(string name) =>
-            json.RootElement.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
-                ? value.GetString()
-                : null;
-        return new EmailPayload(Field("mode"), Field("to"), Field("title"), Field("body"), Field("subject"),
-            Field("line"));
-    }
+    private static EmailPayload ReadEmailPayload(string payloadJson) =>
+        JsonSerializer.Deserialize<EmailPayload>(string.IsNullOrEmpty(payloadJson) ? "{}" : payloadJson, PayloadJson);
 
     /// <summary>
     /// Claims every row of <paramref name="rows"/> in one transaction, or none: when another instance holds any of

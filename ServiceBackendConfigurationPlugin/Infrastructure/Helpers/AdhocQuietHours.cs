@@ -29,8 +29,6 @@ namespace ServiceBackendConfigurationPlugin.Infrastructure.Helpers;
 /// <summary>A recipient's quiet hours (phase 4): pushes inside the window are held until it ends, then sent once.</summary>
 public static class AdhocQuietHours
 {
-    private const int MinutesPerDay = 24 * 60;
-
     /// <summary>
     /// The UTC end of the quiet window when <paramref name="utcNow"/> is inside it, else null. The window is tenant
     /// wall clock [start, end) and wraps midnight when start &gt; end; start == end is an empty window. A local end
@@ -38,30 +36,12 @@ public static class AdhocQuietHours
     /// </summary>
     public static DateTime? DeferUntil(DateTime utcNow, TimeZoneInfo zone, int startMinutes, int endMinutes)
     {
-        if (startMinutes == endMinutes)
-        {
-            return null;
-        }
-
         var local = TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utcNow, DateTimeKind.Utc), zone);
         var minute = (int)local.TimeOfDay.TotalMinutes;
-        var wraps = startMinutes > endMinutes;
-        var inside = wraps
-            ? minute >= startMinutes || minute < endMinutes
-            : minute >= startMinutes && minute < endMinutes;
-        if (!inside)
-        {
-            return null;
-        }
-
-        // Wrapping and still before midnight: the window ends tomorrow.
-        var endDay = wraps && minute >= startMinutes ? local.Date.AddDays(1) : local.Date;
-        var end = DateTime.SpecifyKind(endDay.AddMinutes(endMinutes % MinutesPerDay), DateTimeKind.Unspecified);
-        while (zone.IsInvalidTime(end))
-        {
-            end = end.AddMinutes(1);
-        }
-
-        return TimeZoneInfo.ConvertTimeToUtc(end, zone);
+        var inside = startMinutes < endMinutes
+            ? minute >= startMinutes && minute < endMinutes
+            : startMinutes > endMinutes && (minute >= startMinutes || minute < endMinutes);
+        // Inside the window, its end is the next local occurrence of the end minute.
+        return inside ? AdhocLocalTime.NextLocalOccurrenceUtc(utcNow, zone, endMinutes) : null;
     }
 }

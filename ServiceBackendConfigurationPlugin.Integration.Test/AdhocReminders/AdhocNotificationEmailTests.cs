@@ -180,7 +180,7 @@ public class AdhocNotificationEmailTests : AdhocOutboxTestBase
         await TickAsync();
 
         Assert.That(Email.Sent.Select(m => m.To), Is.EquivalentTo(new[] { Leader, "second@example.com" }));
-        Assert.That(Email.Sent.All(m => m.Subject == "Adhoc: 1 opgaver venter på fordeling"));
+        Assert.That(Email.Sent.All(m => m.Subject == "Adhoc: 1 opgave venter på fordeling"), "the single-task subject");
     }
 
     [Test]
@@ -195,7 +195,7 @@ public class AdhocNotificationEmailTests : AdhocOutboxTestBase
         await TickAsync();
 
         var mail = Email.Sent.Single();
-        Assert.That((mail.Subject, mail.Text), Is.EqualTo(("Adhoc: 1 opgaver venter på fordeling", "Beholdt")));
+        Assert.That((mail.Subject, mail.Text), Is.EqualTo(("Adhoc: 1 opgave venter på fordeling", "Beholdt")));
         Assert.That((await ReloadAsync(keptId)).Status, Is.EqualTo(AdhocNotificationStatus.Sent));
         var dropped = await ReloadAsync(removedId);
         Assert.That((dropped.Status, dropped.LastError), Is.EqualTo((AdhocNotificationStatus.Skipped, "task removed")));
@@ -231,6 +231,54 @@ public class AdhocNotificationEmailTests : AdhocOutboxTestBase
         Assert.That(mails[0].Subject, Is.EqualTo("Adhoc: 5 opgaver venter på fordeling"));
         await using var db = DbHelper.GetDbContext();
         Assert.That(await db.AdhocNotifications.CountAsync(n => n.Status == AdhocNotificationStatus.Sent), Is.EqualTo(5));
+    }
+
+    [Test]
+    public async Task Summary_WithoutSingularSubject_FallsBackToTheTemplate()
+    {
+        // A row written before the plugin added subjectOne.
+        var task = await TaskAsync();
+        var id = await EmailRowAsync(task.Id, Leader, summary: true);
+        await using (var db = DbHelper.GetDbContext())
+        {
+            await db.AdhocNotifications.Where(n => n.Id == id).ExecuteUpdateAsync(s => s.SetProperty(n => n.PayloadJson,
+                "{\"mode\":\"summary\",\"to\":\"leader@example.com\",\"subject\":\"Adhoc: {n} opgaver venter på fordeling\",\"line\":\"L\"}"));
+        }
+
+        await TickAsync();
+
+        Assert.That(Email.Sent.Single().Subject, Is.EqualTo("Adhoc: 1 opgaver venter på fordeling"));
+    }
+
+    [Test]
+    public async Task Summary_IsNotCutByTheBatch()
+    {
+        // More due push rows than one batch holds, written first; the summary rows still go out together.
+        await using (var db = DbHelper.GetDbContext())
+        {
+            for (var i = 0; i < AdhocNotificationJob.BatchSize + 5; i++)
+            {
+                db.AdhocNotifications.Add(new Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities.AdhocNotification
+                {
+                    Type = AdhocNotificationType.Assigned, AdhocTaskId = 1, RecipientSiteId = Site,
+                    Channel = AdhocNotificationChannel.Push, PayloadJson = "{}",
+                    Status = AdhocNotificationStatus.Pending, NextAttemptAt = Clock.UtcNow.UtcDateTime,
+                    DedupeKey = $"1:1:s{Site}:{i}", CreatedAt = DateTime.UtcNow, WorkflowState = "created",
+                });
+            }
+
+            await db.SaveChangesAsync();
+        }
+
+        for (var i = 0; i < 2; i++)
+        {
+            var task = await TaskAsync();
+            await EmailRowAsync(task.Id, Leader, summary: true);
+        }
+
+        await TickAsync();
+
+        Assert.That(Email.Sent.Single().Subject, Is.EqualTo("Adhoc: 2 opgaver venter på fordeling"));
     }
 
     [Test]
