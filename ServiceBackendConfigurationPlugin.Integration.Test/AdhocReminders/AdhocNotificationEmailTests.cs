@@ -282,6 +282,25 @@ public class AdhocNotificationEmailTests : AdhocOutboxTestBase
     }
 
     [Test]
+    public async Task MalformedPayload_FailsThatRow_OthersAreSent()
+    {
+        var bad = await EmailRowAsync(4711, Leader, summary: false);
+        var good = await EmailRowAsync(4712, Leader, summary: false);
+        await using (var db = DbHelper.GetDbContext())
+        {
+            await db.AdhocNotifications.Where(n => n.Id == bad)
+                .ExecuteUpdateAsync(s => s.SetProperty(n => n.PayloadJson, "{not json"));
+        }
+
+        await TickAsync();
+
+        var failed = await ReloadAsync(bad);
+        Assert.That((failed.Status, failed.LastError), Is.EqualTo((AdhocNotificationStatus.Failed, "unreadable payload")));
+        Assert.That((await ReloadAsync(good)).Status, Is.EqualTo(AdhocNotificationStatus.Sent));
+        Assert.That(Email.Sent, Has.Count.EqualTo(1));
+    }
+
+    [Test]
     public void Mask_HidesTheLocalPart()
     {
         Assert.That(AdhocNotificationJob.Mask("jane.doe@example.org"), Is.EqualTo("j***@example.org"));

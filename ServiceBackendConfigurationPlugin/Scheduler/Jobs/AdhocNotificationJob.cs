@@ -327,7 +327,21 @@ public class AdhocNotificationJob : IJob
     private async Task SendEmailsAsync(BackendConfigurationPnDbContext db, List<AdhocNotification> rows, DateTime now)
     {
         var key = _email.ReadKey();
-        var parsed = rows.Select(r => (Row: r, Payload: ReadEmailPayload(r.PayloadJson))).ToList();
+        var parsed = new List<(AdhocNotification Row, EmailPayload Payload)>();
+        foreach (var row in rows)
+        {
+            if (ReadEmailPayload(row.PayloadJson) is { } payload)
+            {
+                parsed.Add((row, payload));
+            }
+            else if (await ClaimAsync(db, row, now) is { } claim)
+            {
+                // One malformed row must not stop the rest of the e-mail: it fails on its own (id only, no address).
+                Console.WriteLine($"fail: AdhocNotificationJob - e-mail row {row.Id} has an unreadable payload");
+                await SetStatusAsync(db, claim, AdhocNotificationStatus.Failed, claim.Attempts, claim.LeasedUntil,
+                    null, "unreadable payload", now);
+            }
+        }
 
         foreach (var (row, payload) in parsed.Where(p => p.Payload.Mode != SummaryMode))
         {
@@ -444,8 +458,19 @@ public class AdhocNotificationJob : IJob
         }
     }
 
-    private static EmailPayload ReadEmailPayload(string payloadJson) =>
-        JsonSerializer.Deserialize<EmailPayload>(string.IsNullOrEmpty(payloadJson) ? "{}" : payloadJson, PayloadJson);
+    /// <summary>The row's e-mail payload, or null when it is not readable JSON of that shape.</summary>
+    private static EmailPayload ReadEmailPayload(string payloadJson)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<EmailPayload>(string.IsNullOrEmpty(payloadJson) ? "{}" : payloadJson,
+                PayloadJson);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 
     /// <summary>
     /// Claims every row of <paramref name="rows"/> in one transaction, or none: when another instance holds any of
