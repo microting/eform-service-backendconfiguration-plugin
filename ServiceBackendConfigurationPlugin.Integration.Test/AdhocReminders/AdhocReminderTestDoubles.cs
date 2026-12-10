@@ -92,3 +92,12 @@ public sealed class FakeAdhocGroupMembers : IAdhocGroupMembers
         return tagIds.SelectMany(id => MembersByTag.GetValueOrDefault(id, [])).Where(onProperty.Contains).ToHashSet();
     }
 }
+
+/// <summary>Site languages by table; a site not listed has none (Danish).</summary>
+public sealed class FakeAdhocSiteLanguages : IAdhocSiteLanguages
+{
+    public Dictionary<int, string> BySite { get; } = [];
+
+    public Task<Dictionary<int, string>> LanguageCodesAsync(IReadOnlyCollection<int> siteIds) =>
+        Task.FromResult(siteIds.Where(BySite.ContainsKey).ToDictionary(id => id, id => BySite[id]));
+}

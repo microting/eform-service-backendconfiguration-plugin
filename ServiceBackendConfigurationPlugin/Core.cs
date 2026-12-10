@@ -303,6 +303,8 @@ public class Core : ISdkEventHandler
                 _container.Register(Component.For<IAdhocReminderSender>().ImplementedBy<FirebaseAdhocReminderSender>());
                 _container.Register(Component.For<IAdhocGroupMembers>()
                     .Instance(new SdkAdhocGroupMembers(_sdkCore)));
+                _container.Register(Component.For<IAdhocSiteLanguages>()
+                    .Instance(new SdkAdhocSiteLanguages(_sdkCore)));
                 _container.Register(Component.For<AdhocReminderJob>());
                 _container.Register(Component.For<AdhocNotificationJob>());
                 _container.Register(Component.For<TailBiteDailyJob>());
