@@ -28,6 +28,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using FirebaseAdmin.Messaging;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities;
+using Microting.EformBackendConfigurationBase.Infrastructure.Enum;
 using Microting.EformBackendConfigurationBase.Infrastructure.Helpers;
 
 namespace ServiceBackendConfigurationPlugin.Infrastructure.SendLog;
@@ -87,9 +88,35 @@ public sealed class NotificationDispatchSet
 
     /// <summary>The dispatch a token's result belongs to.</summary>
     internal NotificationDispatchBuilder For(DeviceToken token, int slot = 0) =>
-        _builders.TryGetValue((token.SdkSiteId, slot), out var builder)
-            ? builder
-            : throw new ArgumentException($"site {token.SdkSiteId} slot {slot} is not part of this send", nameof(token));
+        ForSite(token.SdkSiteId, slot)
+        ?? throw new ArgumentException($"site {token.SdkSiteId} slot {slot} is not part of this send", nameof(token));
+
+    /// <summary>The dispatch of a targeted site's slot; null when the site or slot is not part of this send.</summary>
+    internal NotificationDispatchBuilder ForSite(int sdkSiteId, int slot = 0) =>
+        _builders.GetValueOrDefault((sdkSiteId, slot));
+
+    /// <summary>The pushed title and body on every dispatch, for a sender whose message is the same for
+    /// every site (<see cref="NotificationDispatchBuilder.WithText"/>). Never throws.</summary>
+    public NotificationDispatchSet WithText(string title, string body)
+    {
+        foreach (var builder in _ordered)
+        {
+            builder.WithText(title, body);
+        }
+
+        return this;
+    }
+
+    /// <summary>The entity every dispatch is about (<see cref="NotificationDispatchBuilder.WithSubject"/>). Never throws.</summary>
+    public NotificationDispatchSet WithSubject(NotificationDispatchSubjectType? type, int? id)
+    {
+        foreach (var builder in _ordered)
+        {
+            builder.WithSubject(type, id);
+        }
+
+        return this;
+    }
 
     /// <summary>FCM accepted the message for this token.</summary>
     public void Accepted(DeviceToken token, int slot = 0) => For(token, slot).Accepted(token);

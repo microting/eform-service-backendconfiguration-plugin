@@ -65,6 +65,9 @@ public class TailBiteDailyJob : IJob
 
     public const string FirebaseAppName = "microting-halebid";
 
+    /// <summary>The title of every follow-up reminder push (the body is the action's description).</summary>
+    public const string ReminderTitle = "Opfølgning på halebid";
+
     private static bool _missingCredentialsLogged;
 
     private readonly BackendConfigurationDbContextHelper _dbContextHelper;
@@ -191,9 +194,7 @@ public class TailBiteDailyJob : IJob
 
         // Send log: one dispatch per recipient site (DeviceCount 0 for a site without a device). The
         // reminder runs once a day, so a zero-device dispatch is logged at most daily anyway.
-        var dispatches = new NotificationDispatchSet(recipients, devices, site => new NotificationDispatchSubject(
-            NotificationDispatchKind.TailBiteDailyReminder, NotificationSender.ServiceContainer, HalebidAppId, site,
-            PropertyId: reminder.PropertyId));
+        var dispatches = SendLogDispatches(reminder, recipients, devices);
         sendLog.Add(dispatches);
 
         // No halebid registrations among the recipients: nothing is sent, yet the
@@ -268,6 +269,18 @@ public class TailBiteDailyJob : IJob
 
     private readonly record struct SendOutcome(int Delivered, int TransientFailures, bool SystemicFault);
 
+    /// <summary>
+    /// The send log's dispatches of one reminder: one per recipient site, each with the text
+    /// <see cref="BuildFcmMessages"/> pushes (also when no device gets it) and the action as subject.
+    /// </summary>
+    internal static NotificationDispatchSet SendLogDispatches(
+        TailBiteReminder reminder, IEnumerable<int> recipients, IEnumerable<DeviceToken> devices) =>
+        new NotificationDispatchSet(recipients, devices, site => new NotificationDispatchSubject(
+                NotificationDispatchKind.TailBiteDailyReminder, NotificationSender.ServiceContainer, HalebidAppId, site,
+                PropertyId: reminder.PropertyId))
+            .WithText(ReminderTitle, reminder.Description)
+            .WithSubject(NotificationDispatchSubjectType.TailBiteAssessmentAction, reminder.ActionId);
+
     private static List<Message> BuildFcmMessages(TailBiteReminder reminder, List<DeviceToken> devices)
     {
         return devices.Select(deviceToken => new Message
@@ -278,7 +291,7 @@ public class TailBiteDailyJob : IJob
 #pragma warning restore CS0618
             Notification = new Notification
             {
-                Title = "Opfølgning på halebid",
+                Title = ReminderTitle,
                 Body = reminder.Description
             },
             Data = new Dictionary<string, string>

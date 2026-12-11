@@ -192,6 +192,59 @@ public class ChemicalAlertJobTests : ChemicalJobTestBase
     }
 
     [Test]
+    public async Task SendLog_StoresEachSitesPushedTextInItsLanguage_AndThePlacement()
+    {
+        var (property, placement) = await ArrangeAsync();
+        await AddWorkerAsync(property.Id, 502, admin: true); // no device: still a dispatch, in its own language
+        _sdk.Languages[501] = "da";
+        _sdk.Languages[502] = "en-US";
+        await EnablePushAsync();
+        var sendLog = new SendLog.FakeNotificationSendLog();
+
+        await new ChemicalAlertJob(DbHelper, ChemicalHelper, _sdk, _sender, _time, sendLog).RunAsync();
+
+        var sent = _sender.Sent.Single().Message.Notification;
+        var bySite = sendLog.Recorded.ToDictionary(d => d.Subject.SdkSiteId);
+        Assert.Multiple(() =>
+        {
+            Assert.That(bySite.Keys, Is.EquivalentTo(new[] { 501, 502 }));
+            Assert.That((bySite[501].Title, bySite[501].Body), Is.EqualTo((sent.Title, sent.Body)), "exactly what was pushed");
+            Assert.That(bySite[502].Title, Is.Not.Null.And.Not.EqualTo(sent.Title), "the English text");
+            Assert.That(sendLog.Recorded.Select(d => (d.SubjectType, d.SubjectId)),
+                Is.All.EqualTo(((NotificationDispatchSubjectType?)NotificationDispatchSubjectType.ChemicalPlacement,
+                    (int?)placement.Id)));
+        });
+    }
+
+    [Test]
+    public async Task SendLog_NoRecipientDevice_StillStoresTheTextInTheSitesLanguage_AndThePlacement()
+    {
+        var property = await CreatePropertyAsync("Gården");
+        var location = await CreateLocationAsync(property.Id);
+        var chemicalId = await AddChemicalAsync("Roundup Flex", 5, possession: SixMonthsAway);
+        var placement = await CreatePlacementAsync(location.Id, chemicalId, 5);
+        await AddWorkerAsync(property.Id, 501, admin: true); // no device
+        _sdk.Languages[501] = "da";
+        await EnablePushAsync();
+        var sendLog = new SendLog.FakeNotificationSendLog();
+
+        await new ChemicalAlertJob(DbHelper, ChemicalHelper, _sdk, _sender, _time, sendLog).RunAsync();
+
+        var dispatch = sendLog.Recorded.Single();
+        var logs = await LogsAsync();
+        Assert.Multiple(() =>
+        {
+            Assert.That(_sender.Sent, Is.Empty);
+            Assert.That(logs, Has.Count.EqualTo(1), "the alert is logged as before");
+            Assert.That((dispatch.Subject.SdkSiteId, dispatch.DeviceCount), Is.EqualTo((501, 0)));
+            Assert.That(dispatch.Title, Is.EqualTo("Brugs- og besiddelsesfrist om under 6 måneder"));
+            Assert.That(dispatch.Body, Does.StartWith("Roundup Flex – Gården"));
+            Assert.That((dispatch.SubjectType, dispatch.SubjectId),
+                Is.EqualTo(((NotificationDispatchSubjectType?)NotificationDispatchSubjectType.ChemicalPlacement, (int?)placement.Id)));
+        });
+    }
+
+    [Test]
     public async Task SecondRunSameDay_SendsNothingNew()
     {
         await ArrangeAsync();
