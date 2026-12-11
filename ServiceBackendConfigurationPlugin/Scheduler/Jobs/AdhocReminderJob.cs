@@ -24,6 +24,7 @@ SOFTWARE.
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using FirebaseAdmin;
@@ -147,6 +148,33 @@ public class AdhocReminderJob : IJob
         NotificationDispatchSet dispatches, int taskId, bool isDeadline, DateTime now,
         DailyOnceGate<(int TaskId, bool IsDeadline)> zeroDeviceGate) =>
         !dispatches.HasNoDevices || zeroDeviceGate.TryPass((taskId, isDeadline), now);
+
+    /// <summary>The visible title and body of a due reminder, and the date it is about (deadline or
+    /// visible-from; due evaluation guarantees it is set).</summary>
+    internal static (string Title, string Body, DateTime Date) ReminderText(AdhocTaskEntity task, bool isDeadlineReminder)
+    {
+        var date = isDeadlineReminder ? task.Deadline!.Value : task.VisibleFrom!.Value;
+        var title = string.IsNullOrWhiteSpace(task.Title) ? "Opgave" : task.Title;
+        var body = isDeadlineReminder
+            ? $"Påmindelse: Opgaven har deadline {date:dd-MM-yyyy}"
+            : $"Påmindelse: Opgaven er synlig fra {date:dd-MM-yyyy}";
+        return (title, body, date);
+    }
+
+    /// <summary>
+    /// The send log's dispatches of one reminder: one per targeted site (DeviceCount 0 for a site without
+    /// a device), each with the pushed text (also when no device gets it), the task as subject and the
+    /// reminder's date as PlanDayKey.
+    /// </summary>
+    internal static NotificationDispatchSet SendLogDispatches(
+        AdhocTaskEntity task, string title, string body, DateTime reminderDate,
+        IEnumerable<int> sdkSiteIds, IEnumerable<DeviceToken> tokens) =>
+        new NotificationDispatchSet(sdkSiteIds, tokens, site => new NotificationDispatchSubject(
+                NotificationDispatchKind.AdhocReminder, NotificationSender.ServiceContainer, AdhocAppId, site,
+                PropertyId: task.PropertyId,
+                PlanDayKey: reminderDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)))
+            .WithText(title, body)
+            .WithSubject(NotificationDispatchSubjectType.AdhocTask, task.Id);
 
     public async Task Execute()
     {
@@ -344,10 +372,9 @@ public class AdhocReminderJob : IJob
         var deliveredCount = 0;
         var transientFailures = 0;
 
-        // Send log: one dispatch per targeted site (DeviceCount 0 for a site without a device).
-        var dispatches = new NotificationDispatchSet(sdkSiteIds, tokens, site => new NotificationDispatchSubject(
-            NotificationDispatchKind.AdhocReminder, NotificationSender.ServiceContainer, AdhocAppId, site,
-            PropertyId: task.PropertyId));
+        // The same title and body go into the FCM messages below and onto the send log.
+        var (title, body, reminderDate) = ReminderText(task, isDeadlineReminder);
+        var dispatches = SendLogDispatches(task, title, body, reminderDate, sdkSiteIds, tokens);
         if (ShouldLog(dispatches, task.Id, isDeadlineReminder, now, ZeroDeviceLogGate))
         {
             sendLog.Add(dispatches);
@@ -355,12 +382,6 @@ public class AdhocReminderJob : IJob
 
         if (tokens.Count > 0)
         {
-            var title = string.IsNullOrWhiteSpace(task.Title) ? "Opgave" : task.Title;
-            // Due evaluation guarantees the corresponding date is non-null.
-            var body = isDeadlineReminder
-                ? $"Påmindelse: Opgaven har deadline {task.Deadline!.Value:dd-MM-yyyy}"
-                : $"Påmindelse: Opgaven er synlig fra {task.VisibleFrom!.Value:dd-MM-yyyy}";
-
             var messages = tokens.Select(deviceToken => new Message
             {
                 // Message.Token is marked obsolete in FirebaseAdmin 3.6 in

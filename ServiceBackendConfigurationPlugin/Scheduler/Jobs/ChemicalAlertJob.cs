@@ -281,16 +281,74 @@ public class ChemicalAlertJob(
     /// <summary>
     /// The send log's dispatches of one property's send: one per recipient site and message slot. Up to
     /// <see cref="ChemicalPushMessages.MaxIndividualAlertsPerProperty"/> alerts are one ChemicalAlert slot
-    /// each; more are one ChemicalAlertSummary.
+    /// each, about its placement (in the order <see cref="ChemicalPushMessages.Compose"/> sends them); more
+    /// are one ChemicalAlertSummary, about the property only.
     /// </summary>
     internal static NotificationDispatchSet SendLogDispatches(
-        int propertyId, int alertCount, IEnumerable<int> siteIds, IEnumerable<DeviceToken> tokens)
+        int propertyId, IReadOnlyList<ChemicalDueAlert> alerts, IEnumerable<int> siteIds, IEnumerable<DeviceToken> tokens)
     {
-        var summary = alertCount > ChemicalPushMessages.MaxIndividualAlertsPerProperty;
+        var summary = alerts.Count > ChemicalPushMessages.MaxIndividualAlertsPerProperty;
         var kind = summary ? NotificationDispatchKind.ChemicalAlertSummary : NotificationDispatchKind.ChemicalAlert;
-        return new NotificationDispatchSet(siteIds, tokens, summary ? 1 : alertCount, (site, _) =>
+        var dispatches = new NotificationDispatchSet(siteIds, tokens, summary ? 1 : alerts.Count, (site, _) =>
             new NotificationDispatchSubject(kind, NotificationSender.ServiceContainer, ChemistryAppId, site,
                 PropertyId: propertyId));
+        if (!summary)
+        {
+            foreach (var site in siteIds)
+            {
+                for (var slot = 0; slot < alerts.Count; slot++)
+                {
+                    dispatches.ForSite(site, slot)
+                        ?.WithSubject(NotificationDispatchSubjectType.ChemicalPlacement, alerts[slot].PlacementId);
+                }
+            }
+        }
+
+        return dispatches;
+    }
+
+    /// <summary>
+    /// Puts each site's pushed title and body (in the site's language) on its dispatches: slot i holds
+    /// <paramref name="contentsBySite"/>[site][i], the content its devices' FCM messages are built from.
+    /// </summary>
+    internal static void DescribeSendLog(
+        NotificationDispatchSet dispatches, IReadOnlyDictionary<int, IReadOnlyList<ChemicalPushContent>> contentsBySite)
+    {
+        foreach (var (site, contents) in contentsBySite)
+        {
+            for (var slot = 0; slot < contents.Count; slot++)
+            {
+                dispatches.ForSite(site, slot)?.WithText(contents[slot].Title, contents[slot].Body);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Each recipient site's push contents, in its language; null when there is no recipient site. With
+    /// <paramref name="forSend"/> the contents are pushed, so a failure throws as the send always did.
+    /// Without (no device at all) they are for the send log only: any failure gives null (the dispatches
+    /// keep their subject, Title/Body stay null), never failing the property.
+    /// </summary>
+    private async Task<Dictionary<int, IReadOnlyList<ChemicalPushContent>>> ComposeBySiteAsync(
+        int propertyId, string propertyName, IReadOnlyList<ChemicalDueAlert> alerts, List<int> siteIds,
+        string customerNo, bool forSend)
+    {
+        if (siteIds.Count == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            var languages = await sdkDirectory.LanguageCodesAsync(siteIds);
+            return siteIds.ToDictionary(site => site, site => ChemicalPushMessages.Compose(
+                propertyId, propertyName, alerts, languages.GetValueOrDefault(site), customerNo));
+        }
+        catch (Exception e) when (!forSend)
+        {
+            Console.WriteLine($"warn: ChemicalAlertJob property {propertyId} - send-log text not composed ({e.GetType().Name})");
+            return null;
+        }
     }
 
     private async Task SendForPropertyAsync(
@@ -300,15 +358,21 @@ public class ChemicalAlertJob(
         var propertyName = await db.Properties.Where(p => p.Id == propertyId).Select(p => p.Name).SingleAsync();
         var siteIds = await SelectRecipientSiteIds(db.ChemicalWorkerPermissions, db.PropertyWorkers, propertyId).ToListAsync();
         List<DeviceToken> tokens = siteIds.Count == 0 ? [] : await SelectRecipientTokens(db.DeviceTokens, siteIds).ToListAsync();
-        var dispatches = SendLogDispatches(propertyId, alerts.Count, siteIds, tokens);
+        var dispatches = SendLogDispatches(propertyId, alerts, siteIds, tokens);
         run.Dispatches.Add(dispatches);
+
+        // Each recipient site's contents, in its language, go to its devices and onto its dispatches.
+        var contentsBySite = await ComposeBySiteAsync(
+            propertyId, propertyName, alerts, siteIds, customerNo, forSend: tokens.Count > 0);
+        if (contentsBySite != null)
+        {
+            DescribeSendLog(dispatches, contentsBySite);
+        }
 
         if (tokens.Count > 0)
         {
-            var languages = await sdkDirectory.LanguageCodesAsync(tokens.Select(t => t.SdkSiteId).Distinct().ToList());
             var sends = tokens
-                .SelectMany(token => ChemicalPushMessages
-                    .Compose(propertyId, propertyName, alerts, languages.GetValueOrDefault(token.SdkSiteId), customerNo)
+                .SelectMany(token => contentsBySite[token.SdkSiteId]
                     .Select((content, slot) =>
                         (Token: token, Slot: slot, Message: ChemicalPushMessages.ToFcmMessage(content, token.FcmToken))))
                 .ToList();

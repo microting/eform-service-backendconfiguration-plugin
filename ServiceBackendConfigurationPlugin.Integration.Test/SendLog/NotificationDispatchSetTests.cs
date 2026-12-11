@@ -25,6 +25,7 @@ SOFTWARE.
 namespace ServiceBackendConfigurationPlugin.Integration.Test.SendLog;
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using FirebaseAdmin.Messaging;
@@ -41,6 +42,11 @@ public class NotificationDispatchSetTests
 {
     private static DeviceToken Token(int id, int sdkSiteId, string platform = "android") =>
         new() { Id = id, SdkSiteId = sdkSiteId, AppId = "adhoc", Platform = platform, FcmToken = $"fcm-{id}" };
+
+    private static ChemicalDueAlert[] Alerts(int count) => Enumerable.Range(0, count)
+        .Select(i => new ChemicalDueAlert(100 + i, 7, 200 + i, $"Product {i}", ChemicalAlertThresholdEnum.SixMonths,
+            ChemicalDeadlineKindEnum.UseAndPossession, null, new DateOnly(2027, 3, 15)))
+        .ToArray();
 
     private static NotificationDispatchSet AdhocSet(int[] sites, params DeviceToken[] tokens) =>
         new(sites, tokens, site => new NotificationDispatchSubject(
@@ -143,7 +149,7 @@ public class NotificationDispatchSetTests
     public async Task CallAsync_WithSlots_LogsEachSlotUnanswered_WithTheCallsCode()
     {
         var a = Token(1, 10);
-        var set = ChemicalAlertJob.SendLogDispatches(propertyId: 7, alertCount: 2, siteIds: [10], tokens: [a]);
+        var set = ChemicalAlertJob.SendLogDispatches(propertyId: 7, alerts: Alerts(2), siteIds: [10], tokens: [a]);
 
         await Assert.ThrowsAsync<OperationCanceledException>(() =>
             set.CallAsync<int>(() => throw new OperationCanceledException(), [(a, 0), (a, 1)]));
@@ -205,7 +211,7 @@ public class NotificationDispatchSetTests
     {
         var a = Token(1, 10);
         var b = Token(2, 20);
-        var set = ChemicalAlertJob.SendLogDispatches(propertyId: 7, alertCount: 2, siteIds: [10, 20], tokens: [a, b]);
+        var set = ChemicalAlertJob.SendLogDispatches(propertyId: 7, alerts: Alerts(2), siteIds: [10, 20], tokens: [a, b]);
 
         set.Accepted(a, slot: 0);
         set.Failed(a, ChemicalAlertJob.SendLogErrorCode(ChemicalPushOutcome.SenderIdMismatch), slot: 1);
@@ -226,12 +232,122 @@ public class NotificationDispatchSetTests
     [Test]
     public void ChemicalSend_MoreThanThreeAlerts_IsOneSummaryDispatchPerSite()
     {
-        var set = ChemicalAlertJob.SendLogDispatches(propertyId: 7, alertCount: 5, siteIds: [10, 20], tokens: [Token(1, 10)]);
+        var set = ChemicalAlertJob.SendLogDispatches(propertyId: 7, alerts: Alerts(5), siteIds: [10, 20], tokens: [Token(1, 10)]);
 
         Assert.That(set.Dispatches.Select(d => (d.Subject.Kind, d.Subject.SdkSiteId, d.DeviceCount)), Is.EqualTo(new[]
         {
             (NotificationDispatchKind.ChemicalAlertSummary, 10, 1),
             (NotificationDispatchKind.ChemicalAlertSummary, 20, 0)
         }));
+    }
+
+    [Test]
+    public void WithTextAndSubject_ReachEveryDispatch_IncludingASiteWithoutADevice_AndTheBuiltRow()
+    {
+        var set = AdhocSet([10, 20], Token(1, 10))
+            .WithText("  Title  ", "Body")
+            .WithSubject(NotificationDispatchSubjectType.AdhocTask, 42);
+
+        var rows = set.Dispatches.Select(d => d.Build(new DateTime(2026, 12, 11, 8, 0, 0, DateTimeKind.Utc))).ToList();
+        Assert.That(rows.Select(r => (r.SdkSiteId, r.DeviceCount, r.Title, r.Body, r.SubjectType, r.SubjectId)), Is.EqualTo(new[]
+        {
+            (10, 1, "Title", "Body", (NotificationDispatchSubjectType?)NotificationDispatchSubjectType.AdhocTask, (int?)42),
+            (20, 0, "Title", "Body", (NotificationDispatchSubjectType?)NotificationDispatchSubjectType.AdhocTask, (int?)42)
+        }));
+    }
+
+    [TestCase(true, "Påmindelse: Opgaven har deadline 24-12-2026", "2026-12-24")]
+    [TestCase(false, "Påmindelse: Opgaven er synlig fra 20-12-2026", "2026-12-20")]
+    public void AdhocReminder_StoresThePushedText_TheTask_AndTheReminderDate(bool isDeadline, string body, string planDayKey)
+    {
+        var task = new AdhocTaskEntity
+        {
+            Id = 42, PropertyId = 5, Title = "Rengør stald",
+            Deadline = new DateTime(2026, 12, 24, 0, 0, 0, DateTimeKind.Utc),
+            VisibleFrom = new DateTime(2026, 12, 20, 0, 0, 0, DateTimeKind.Utc)
+        };
+
+        var (title, pushedBody, date) = AdhocReminderJob.ReminderText(task, isDeadline);
+        var set = AdhocReminderJob.SendLogDispatches(task, title, pushedBody, date, [10, 20], [Token(1, 10)]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That((title, pushedBody), Is.EqualTo(("Rengør stald", body)));
+            Assert.That(set.Dispatches.Select(d => d.Subject.SdkSiteId), Is.EqualTo(new[] { 10, 20 }));
+            Assert.That(set.Dispatches.Select(d => (d.Title, d.Body, d.SubjectType, d.SubjectId)),
+                Is.All.EqualTo(("Rengør stald", body,
+                    (NotificationDispatchSubjectType?)NotificationDispatchSubjectType.AdhocTask, (int?)42)));
+            Assert.That(set.Dispatches.Select(d => (d.Subject.PlanDayKey, d.Subject.PropertyId, d.Subject.Kind)),
+                Is.All.EqualTo((planDayKey, (int?)5, NotificationDispatchKind.AdhocReminder)));
+        });
+    }
+
+    [Test]
+    public void AdhocReminder_WithoutATitle_StoresTheFallbackTitleThatIsPushed()
+    {
+        var task = new AdhocTaskEntity { Id = 1, PropertyId = 5, Title = " ", Deadline = new DateTime(2026, 12, 24) };
+
+        var (title, body, date) = AdhocReminderJob.ReminderText(task, isDeadlineReminder: true);
+        var dispatch = AdhocReminderJob.SendLogDispatches(task, title, body, date, [10], []).Dispatches.Single();
+
+        Assert.That((dispatch.Title, dispatch.DeviceCount), Is.EqualTo(("Opgave", 0)));
+    }
+
+    [Test]
+    public void TailBiteReminder_StoresThePushedText_AndTheAction()
+    {
+        var reminder = new TailBiteReminder(ActionId: 77, OutbreakId: 3, PropertyId: 5, Description: "Tjek stien", RecipientSiteIds: [10, 20]);
+
+        var set = TailBiteDailyJob.SendLogDispatches(reminder, reminder.RecipientSiteIds, [Token(1, 10)]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(TailBiteDailyJob.ReminderTitle, Is.EqualTo("Opfølgning på halebid"));
+            Assert.That(set.Dispatches.Select(d => d.Subject.SdkSiteId), Is.EqualTo(new[] { 10, 20 }));
+            Assert.That(set.Dispatches.Select(d => (d.Title, d.Body, d.SubjectType, d.SubjectId)),
+                Is.All.EqualTo(("Opfølgning på halebid", "Tjek stien",
+                    (NotificationDispatchSubjectType?)NotificationDispatchSubjectType.TailBiteAssessmentAction, (int?)77)));
+        });
+    }
+
+    [Test]
+    public void ChemicalSend_EachSlotIsAboutItsPlacement_WithEachSitesOwnText()
+    {
+        var alerts = Alerts(2);
+        var set = ChemicalAlertJob.SendLogDispatches(propertyId: 7, alerts: alerts, siteIds: [10, 20], tokens: [Token(1, 10)]);
+        var contents = new Dictionary<int, IReadOnlyList<ChemicalPushContent>>
+        {
+            [10] = ChemicalPushMessages.Compose(7, "Gården", alerts, "da", "4711"),
+            [20] = ChemicalPushMessages.Compose(7, "Gården", alerts, "en-US", "4711")
+        };
+
+        ChemicalAlertJob.DescribeSendLog(set, contents);
+
+        var expected = new[] { (Site: 10, Slot: 0), (Site: 10, Slot: 1), (Site: 20, Slot: 0), (Site: 20, Slot: 1) }
+            .Select(x => (x.Site, contents[x.Site][x.Slot].Title, contents[x.Site][x.Slot].Body,
+                (NotificationDispatchSubjectType?)NotificationDispatchSubjectType.ChemicalPlacement,
+                (int?)alerts[x.Slot].PlacementId));
+        Assert.Multiple(() =>
+        {
+            Assert.That(set.Dispatches.Select(d => (d.Subject.SdkSiteId, d.Title, d.Body, d.SubjectType, d.SubjectId)),
+                Is.EqualTo(expected));
+            Assert.That(contents[10][0].Title, Is.Not.EqualTo(contents[20][0].Title), "each site in its own language");
+        });
+    }
+
+    [Test]
+    public void ChemicalSummary_StoresTheSummaryTextAndThePropertyName_WithoutASubject()
+    {
+        var alerts = Alerts(5);
+        var set = ChemicalAlertJob.SendLogDispatches(propertyId: 7, alerts: alerts, siteIds: [10], tokens: [Token(1, 10)]);
+
+        ChemicalAlertJob.DescribeSendLog(set, new Dictionary<int, IReadOnlyList<ChemicalPushContent>>
+        {
+            [10] = ChemicalPushMessages.Compose(7, "Gården", alerts, "da", "4711")
+        });
+
+        var dispatch = set.Dispatches.Single();
+        Assert.That((dispatch.Title, dispatch.Body, dispatch.SubjectType, dispatch.SubjectId),
+            Is.EqualTo((ChemicalAlertTexts.For("da").SummaryTitle(5), "Gården", (NotificationDispatchSubjectType?)null, (int?)null)));
     }
 }
