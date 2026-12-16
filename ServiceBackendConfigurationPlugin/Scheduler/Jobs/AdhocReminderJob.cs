@@ -24,6 +24,7 @@ SOFTWARE.
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
@@ -34,10 +35,12 @@ using Microting.eForm.Infrastructure.Constants;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities;
 using Microting.EformBackendConfigurationBase.Infrastructure.Enum;
+using Microting.EformBackendConfigurationBase.Infrastructure.Helpers;
 using AdhocDeadline = Microting.EformBackendConfigurationBase.Infrastructure.Helpers.AdhocDeadline;
 using AdhocTimeZone = Microting.EformBackendConfigurationBase.Infrastructure.Helpers.AdhocTimeZone;
 using Sentry;
 using ServiceBackendConfigurationPlugin.Infrastructure.Helpers;
+using ServiceBackendConfigurationPlugin.Infrastructure.SendLog;
 
 [assembly: InternalsVisibleTo("ServiceBackendConfigurationPlugin.Integration.Test")]
 
@@ -139,6 +142,10 @@ public class AdhocReminderJob : IJob
     // appears so a later removal logs again.
     private static bool _missingCredentialsLogged;
 
+    // A one-shot reminder whose sites have no device retries every hour; its zero-device dispatch is
+    // logged once per day per task and kind (dashboards count dispatch rows as sends).
+    private static readonly DailyOnceGate<(int TaskId, bool IsDeadline)> ZeroDeviceLogGate = new();
+
     /// <summary>§7.4: TaskManagementEnabled = false keeps a worker out of the recipients while this is on.</summary>
     internal const string AccessEnforcedKey = "BackendConfigurationSettings:AdhocAccessEnforced";
 
@@ -146,21 +153,68 @@ public class AdhocReminderJob : IJob
     private readonly IAdhocReminderSender _sender;
     private readonly TimeProvider _time;
     private readonly IAdhocGroupMembers _groups;
+    private readonly BackgroundSendLog _sendLog;
 
     /// <summary>
     /// <paramref name="time"/> is read as <see cref="TimeProvider.GetUtcNow"/> and converted into the
     /// tenant zone; the server's local zone is never used. Production passes <see cref="TimeProvider.System"/>
     /// (registered by ChemicalJobsInstaller). Tests pass a fixed clock and a fake sender.
     /// </summary>
+    /// <param name="sendLog">The push-notification send log; null logs nothing.</param>
     public AdhocReminderJob(
         BackendConfigurationDbContextHelper dbContextHelper, IAdhocReminderSender sender, TimeProvider time,
-        IAdhocGroupMembers groups)
+        IAdhocGroupMembers groups, INotificationSendLog sendLog = null)
     {
         _dbContextHelper = dbContextHelper;
         _sender = sender;
         _time = time;
         _groups = groups;
+        _sendLog = BackgroundSendLog.For(sendLog);
     }
+
+    /// <summary>
+    /// Whether a reminder's send-log dispatches are written: always when a site had a device; a send with
+    /// no device at all only the first time that day for this task and kind (the job's tenant-local day).
+    /// </summary>
+    internal static bool ShouldLog(
+        NotificationDispatchSet dispatches, int taskId, bool isDeadline, DateTime now,
+        DailyOnceGate<(int TaskId, bool IsDeadline)> zeroDeviceGate) =>
+        !dispatches.HasNoDevices || zeroDeviceGate.TryPass((taskId, isDeadline), now);
+
+    /// <summary>
+    /// The visible title and body of a due reminder, and the date it is about (deadline or visible-from;
+    /// due evaluation guarantees it is set). A deadline reminder shows <paramref name="deadlineDate"/>, the
+    /// tenant-local date the job resolves; without it the task's DeadlineDate, else the calendar date of
+    /// its legacy Deadline.
+    /// </summary>
+    internal static (string Title, string Body, DateTime Date) ReminderText(
+        AdhocTaskEntity task, bool isDeadlineReminder, DateOnly? deadlineDate = null)
+    {
+        var date = isDeadlineReminder
+            ? (deadlineDate ?? task.DeadlineDate ?? DateOnly.FromDateTime(task.Deadline!.Value))
+            .ToDateTime(TimeOnly.MinValue)
+            : task.VisibleFrom!.Value;
+        var title = string.IsNullOrWhiteSpace(task.Title) ? "Opgave" : task.Title;
+        var body = isDeadlineReminder
+            ? $"Påmindelse: Opgaven har deadline {date:dd-MM-yyyy}"
+            : $"Påmindelse: Opgaven er synlig fra {date:dd-MM-yyyy}";
+        return (title, body, date);
+    }
+
+    /// <summary>
+    /// The send log's dispatches of one reminder: one per targeted site (DeviceCount 0 for a site without
+    /// a device), each with the pushed text (also when no device gets it), the task as subject and the
+    /// reminder's date as PlanDayKey.
+    /// </summary>
+    internal static NotificationDispatchSet SendLogDispatches(
+        AdhocTaskEntity task, string title, string body, DateTime reminderDate,
+        IEnumerable<int> sdkSiteIds, IEnumerable<DeviceToken> tokens) =>
+        new NotificationDispatchSet(sdkSiteIds, tokens, site => new NotificationDispatchSubject(
+                NotificationDispatchKind.AdhocReminder, NotificationSender.ServiceContainer, AdhocAppId, site,
+                PropertyId: task.PropertyId,
+                PlanDayKey: reminderDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)))
+            .WithText(title, body)
+            .WithSubject(NotificationDispatchSubjectType.AdhocTask, task.Id);
 
     public async Task Execute()
     {
@@ -241,11 +295,14 @@ public class AdhocReminderJob : IJob
 
         _sender.Prepare(serviceAccountJson);
 
+        // Send log: collected per reminder, written once every reminder's marker is saved (a slow log
+        // never holds a send or a marker back); a send that threw is still logged.
+        var dispatches = new List<NotificationDispatchSet>();
         foreach (var (task, deadlineDate) in dueReminders)
         {
             try
             {
-                await SendReminderForTask(db, serviceAccountJson, task, deadlineDate, now);
+                await SendReminderForTask(db, serviceAccountJson, task, deadlineDate, now, dispatches);
             }
             catch (Exception e)
             {
@@ -255,6 +312,8 @@ public class AdhocReminderJob : IJob
                 SentrySdk.CaptureException(e);
             }
         }
+
+        NotificationDispatchSet.RecordAll(_sendLog, dispatches);
     }
 
     /// <summary>
@@ -322,7 +381,7 @@ public class AdhocReminderJob : IJob
 
     private async Task SendReminderForTask(
         BackendConfigurationPnDbContext db, string serviceAccountJson,
-        AdhocTaskEntity task, DateOnly? deadlineDate, DateTime now)
+        AdhocTaskEntity task, DateOnly? deadlineDate, DateTime now, List<NotificationDispatchSet> sendLog)
     {
         // A deadline reminder carries its resolved tenant-local date; a visible-from reminder carries none.
         var isDeadlineReminder = deadlineDate != null;
@@ -341,14 +400,16 @@ public class AdhocReminderJob : IJob
         var deliveredCount = 0;
         var transientFailures = 0;
 
+        // The same title and body go into the FCM messages below and onto the send log.
+        var (title, body, reminderDate) = ReminderText(task, isDeadlineReminder, deadlineDate);
+        var dispatches = SendLogDispatches(task, title, body, reminderDate, sdkSiteIds, tokens);
+        if (ShouldLog(dispatches, task.Id, isDeadlineReminder, now, ZeroDeviceLogGate))
+        {
+            sendLog.Add(dispatches);
+        }
+
         if (tokens.Count > 0)
         {
-            var title = string.IsNullOrWhiteSpace(task.Title) ? "Opgave" : task.Title;
-            // Due evaluation guarantees the corresponding date is non-null.
-            var body = isDeadlineReminder
-                ? $"Påmindelse: Opgaven har deadline {deadlineDate!.Value:dd-MM-yyyy}"
-                : $"Påmindelse: Opgaven er synlig fra {task.VisibleFrom!.Value:dd-MM-yyyy}";
-
             var messages = tokens.Select(deviceToken => new Message
             {
                 // Message.Token is marked obsolete in FirebaseAdmin 3.6 in
@@ -382,7 +443,8 @@ public class AdhocReminderJob : IJob
             for (var offset = 0; offset < messages.Count; offset += FcmBatchLimit)
             {
                 var chunk = messages.Skip(offset).Take(FcmBatchLimit).ToList();
-                var responses = await _sender.SendEachAsync(serviceAccountJson, chunk);
+                var responses = await dispatches.CallAsync(
+                    () => _sender.SendEachAsync(serviceAccountJson, chunk), tokens.Skip(offset));
 
                 var outcomes = responses
                     .Select(x => x.Success ? null : x.ErrorCode)
@@ -398,6 +460,7 @@ public class AdhocReminderJob : IJob
                     Console.WriteLine($"fail: {credentialFault}");
                     SentrySdk.CaptureMessage(credentialFault, SentryLevel.Error);
                     transientFailures += outcomes.Count;
+                    dispatches.FailedAll(tokens, offset, outcomes);
                     continue;
                 }
 
@@ -406,11 +469,13 @@ public class AdhocReminderJob : IJob
                     if (responses[i].Success)
                     {
                         deliveredCount++;
+                        dispatches.Accepted(tokens[offset + i]);
                         continue;
                     }
 
                     var errorCode = outcomes[i];
                     var deviceToken = tokens[offset + i];
+                    dispatches.Failed(deviceToken, FcmErrorCode.Of(errorCode));
                     if (errorCode is MessagingErrorCode.Unregistered
                         or MessagingErrorCode.InvalidArgument)
                     {
@@ -421,6 +486,7 @@ public class AdhocReminderJob : IJob
                             $"info: AdhocReminderJob - soft-deleting dead device token " +
                             $"{deviceToken.Id} (site {deviceToken.SdkSiteId}, {errorCode})");
                         await deviceToken.Delete(db);
+                        dispatches.Pruned(deviceToken);
                     }
                     else if (errorCode is MessagingErrorCode.SenderIdMismatch)
                     {
@@ -443,6 +509,7 @@ public class AdhocReminderJob : IJob
                         Console.WriteLine($"warn: {invariantViolation}");
                         SentrySdk.CaptureMessage(invariantViolation, SentryLevel.Warning);
                         await deviceToken.Delete(db);
+                        dispatches.Pruned(deviceToken);
                     }
                     else
                     {

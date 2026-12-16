@@ -26,7 +26,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using FirebaseAdmin.Messaging;
@@ -36,6 +35,7 @@ using Microting.EformBackendConfigurationBase.Infrastructure.Data;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities;
 using Microting.EformBackendConfigurationBase.Infrastructure.Enum;
 using Microting.EformBackendConfigurationBase.Infrastructure.Helpers;
+using ServiceBackendConfigurationPlugin.Infrastructure.SendLog;
 
 namespace ServiceBackendConfigurationPlugin.Infrastructure.TaskReminders;
 
@@ -87,6 +87,7 @@ public sealed class TaskReminderDeliverer
     private readonly ITaskReminderSender _sender;
     private readonly Func<DateTime> _utcNow;
     private readonly Action<string> _log;
+    private readonly BackgroundSendLog _sendLog;
     private readonly Dictionary<string, DateTime> _lastLogged = new();
 
     // Warnings that can repeat for every reminder and every retry are logged at most this often.
@@ -96,13 +97,30 @@ public sealed class TaskReminderDeliverer
         Func<CancellationToken, Task<BackendConfigurationPnDbContext>> createContext,
         ITaskReminderSender sender,
         Func<DateTime> utcNow = null,
-        Action<string> log = null)
+        Action<string> log = null,
+        INotificationSendLog sendLog = null)
     {
         _createContext = createContext ?? throw new ArgumentNullException(nameof(createContext));
         _sender = sender ?? throw new ArgumentNullException(nameof(sender));
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
         _log = log ?? Console.WriteLine;
+        _sendLog = BackgroundSendLog.For(sendLog);
     }
+
+    /// <summary>
+    /// The send log's subject of one delivery attempt of <paramref name="row"/>: the reminder or its
+    /// withdraw, with the row's id and planning snapshot.
+    /// </summary>
+    public static NotificationDispatchSubject DispatchSubject(TaskNotification row, bool withdraw) => new(
+        withdraw ? NotificationDispatchKind.TaskReminderWithdraw : NotificationDispatchKind.TaskReminder,
+        NotificationSender.ServiceContainer,
+        EformAppId,
+        row.SdkSiteId,
+        TaskNotificationId: row.Id,
+        PropertyId: row.PropertyId,
+        AreaRulePlanningId: row.AreaRulePlanningId,
+        PlanDayKey: row.PlanDayKey,
+        PlannedStartUtc: row.PlannedStartUtc);
 
     /// <summary>What one pass did, for logs and tests.</summary>
     public sealed record PassResult(
@@ -130,29 +148,6 @@ public sealed class TaskReminderDeliverer
     /// <summary>Back-off after the n-th attempt: 2, 4, 8, 16, 32, then 60 seconds.</summary>
     public static TimeSpan BackOff(int attempts) =>
         attempts >= 6 ? MaxBackOff : TimeSpan.FromSeconds(Math.Min(MaxBackOff.TotalSeconds, Math.Pow(2, Math.Max(1, attempts))));
-
-    /// <summary>An FCM error code as stored in LastError: kebab case ("unregistered", "sender-id-mismatch").</summary>
-    public static string ErrorCode(MessagingErrorCode? code)
-    {
-        if (code == null)
-        {
-            return "send-error";
-        }
-
-        var name = code.Value.ToString();
-        var result = new StringBuilder();
-        for (var i = 0; i < name.Length; i++)
-        {
-            if (char.IsUpper(name[i]) && i > 0)
-            {
-                result.Append('-');
-            }
-
-            result.Append(char.ToLowerInvariant(name[i]));
-        }
-
-        return result.ToString();
-    }
 
     /// <summary>Returns expired leases to their queue (a deliverer died or hung). Returns the count.</summary>
     public async Task<int> ReapAsync(CancellationToken cancellationToken)
@@ -220,6 +215,10 @@ public sealed class TaskReminderDeliverer
             ? await BadgeCountAsync(db, row, now, cancellationToken).ConfigureAwait(false)
             : null;
 
+        // The send log's record of this attempt (one per attempt, written once after the row is marked).
+        var dispatch = _sendLog == null ? null : new NotificationDispatchBuilder(DispatchSubject(row, withdraw), tokens.Count);
+        var called = false;
+
         var delivered = 0;
         var pruned = 0;
         var tooLate = false;
@@ -234,6 +233,7 @@ public sealed class TaskReminderDeliverer
             if (sendNow >= giveUpAt)
             {
                 tooLate = true;
+                dispatch?.FailedUnanswered(tokens.Count - offset, "too-late");
                 break;
             }
 
@@ -248,24 +248,18 @@ public sealed class TaskReminderDeliverer
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
                 timeout.CancelAfter(SendTimeout);
+                called = true;
                 try
                 {
                     outcomes = await _sender.SendEachAsync(messages, timeout.Token).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
                 {
-                    transientCode ??= "timeout";
-                    continue;
-                }
-                catch (FirebaseMessagingException e)
-                {
-                    // The whole call failed (e.g. authentication, network): nothing is known about the tokens.
-                    transientCode ??= e.MessagingErrorCode is { } code ? ErrorCode(code) : "send-error";
-                    continue;
-                }
-                catch (Exception e) when (e is not OperationCanceledException)
-                {
-                    transientCode ??= "send-error";
+                    // The whole call failed (timeout, authentication, network): nothing is known about the
+                    // tokens. "timeout", the FCM code, or "send-error".
+                    var callCode = FcmErrorCode.OfException(e);
+                    transientCode ??= callCode;
+                    dispatch?.FailedUnanswered(chunk.Count, callCode);
                     continue;
                 }
             }
@@ -284,8 +278,11 @@ public sealed class TaskReminderDeliverer
                 if (outcome.Success)
                 {
                     delivered++;
+                    dispatch?.Accepted(chunk[i]);
                     continue;
                 }
+
+                dispatch?.Failed(chunk[i], FcmErrorCode.Of(outcome.ErrorCode));
 
                 switch (outcome.ErrorCode)
                 {
@@ -293,7 +290,7 @@ public sealed class TaskReminderDeliverer
                         // Read as a fault in OUR message (e.g. APNs headers Apple rejects), never as a dead
                         // token: pruning here could remove every iOS token of a site whose Android phones
                         // accept. A permanent failure for this token; the token is kept.
-                        permanentCode ??= ErrorCode(outcome.ErrorCode);
+                        permanentCode ??= FcmErrorCode.Of(outcome.ErrorCode);
                         LogThrottled("invalid-argument",
                             $"warn: TaskReminderDeliverer: row {row.Id} site {row.SdkSiteId}: a device answered invalid-argument; treated as a fault in the message, token kept (logged at most once an hour)");
                         break;
@@ -305,32 +302,57 @@ public sealed class TaskReminderDeliverer
                         if (await PruneAsync(db, chunk[i], row, outcome.ErrorCode.Value, cancellationToken).ConfigureAwait(false))
                         {
                             pruned++;
+                            dispatch?.Pruned(chunk[i]);
                         }
 
-                        permanentCode ??= ErrorCode(outcome.ErrorCode);
+                        permanentCode ??= FcmErrorCode.Of(outcome.ErrorCode);
                         break;
                     case MessagingErrorCode.ThirdPartyAuthError:
                         // The APNs or web-push credential of the Firebase project; the token is fine.
-                        permanentCode ??= ErrorCode(outcome.ErrorCode);
+                        permanentCode ??= FcmErrorCode.Of(outcome.ErrorCode);
                         break;
                     default:
                         // Unavailable, Internal, QuotaExceeded, or no code: try again.
-                        transientCode ??= ErrorCode(outcome.ErrorCode);
+                        transientCode ??= FcmErrorCode.Of(outcome.ErrorCode);
                         break;
                 }
+            }
+
+            if (outcomes.Count < chunk.Count)
+            {
+                // Not expected from FCM: the tokens without an answer are unknown.
+                dispatch?.FailedUnanswered(chunk.Count - outcomes.Count, "send-error");
             }
 
             if (unprovenMismatches > 0)
             {
                 // Possibly a credential fault: the row retries under this code (it wins over others).
-                transientCode = ErrorCode(MessagingErrorCode.SenderIdMismatch);
+                transientCode = FcmErrorCode.Of(MessagingErrorCode.SenderIdMismatch);
                 LogThrottled("sender-id-mismatch",
                     $"warn: TaskReminderDeliverer: row {row.Id} site {row.SdkSiteId}: {unprovenMismatches} token(s) failed with sender-id-mismatch and none succeeded; possible credential fault, no such token pruned (logged at most once an hour)");
             }
         }
 
         tally.Pruned += pruned;
-        now = _utcNow();
+        await FinishAsync(db, row, withdraw, giveUpAt, tokens.Count, delivered, pruned, tooLate, transientCode,
+            permanentCode, tally, cancellationToken).ConfigureAwait(false);
+
+        // The send log, handed over AFTER the row's state is saved and written in the background (a slow
+        // log never delays the next send); it never fails the reminder. Nothing is written when no
+        // Firebase call was made for a site that has devices.
+        if (dispatch != null && (called || tokens.Count == 0))
+        {
+            _sendLog.Record(dispatch);
+        }
+    }
+
+    /// <summary>The one Mark* call of a delivery attempt, from what the sends returned.</summary>
+    private async Task FinishAsync(
+        BackendConfigurationPnDbContext db, TaskNotification row, bool withdraw, DateTime giveUpAt, int tokenCount,
+        int delivered, int pruned, bool tooLate, string transientCode, string permanentCode, Tally tally,
+        CancellationToken cancellationToken)
+    {
+        var now = _utcNow();
         if (tooLate && delivered == 0)
         {
             // Nothing left before the start (cut-off): a reminder expires, a withdraw fails.
@@ -341,7 +363,7 @@ public sealed class TaskReminderDeliverer
         // A withdraw stays retryable while any phone failed transiently (repeating a silent withdraw is
         // harmless); otherwise that phone would keep the notification on screen.
         var withdrawIncomplete = withdraw && transientCode != null && !tooLate;
-        if ((delivered > 0 && !withdrawIncomplete) || tokens.Count == 0)
+        if ((delivered > 0 && !withdrawIncomplete) || tokenCount == 0)
         {
             // Delivered to at least one phone, or nobody to tell (no opted-in token): done. Known limit
             // for a REMINDER: a phone that failed transiently in the same call is not retried (one row per
@@ -359,9 +381,9 @@ public sealed class TaskReminderDeliverer
                     tally, t => t.Sent++).ConfigureAwait(false);
             }
 
-            if (tokens.Count > 0)
+            if (tokenCount > 0)
             {
-                _log($"info: TaskReminderDeliverer: row {row.Id} site {row.SdkSiteId}: {(withdraw ? "withdraw" : "reminder")} delivered to {delivered} of {tokens.Count} device(s), {pruned} dead token(s) removed");
+                _log($"info: TaskReminderDeliverer: row {row.Id} site {row.SdkSiteId}: {(withdraw ? "withdraw" : "reminder")} delivered to {delivered} of {tokenCount} device(s), {pruned} dead token(s) removed");
             }
 
             return;
@@ -462,7 +484,7 @@ public sealed class TaskReminderDeliverer
         {
             cancellationToken.ThrowIfCancellationRequested();
             await token.Delete(db).ConfigureAwait(false);
-            _log($"info: TaskReminderDeliverer: row {row.Id} site {row.SdkSiteId}: device token {token.Id} removed ({ErrorCode(code)})");
+            _log($"info: TaskReminderDeliverer: row {row.Id} site {row.SdkSiteId}: device token {token.Id} removed ({FcmErrorCode.Of(code)})");
             return true;
         }
         catch (Exception e) when (e is not OperationCanceledException)
