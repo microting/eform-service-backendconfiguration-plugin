@@ -479,181 +479,14 @@ public class SearchListJob : IJob
                     {
                         try
                         {
-                            var today = new DateTime(DateTime.Now.Year, DateTime.Now.Month, DateTime.Now.Day, 0, 0, 0);
-                            var complianceList = await _backendConfigurationDbContext.Compliances
-                                .Where(x => x.PropertyId == property.Id)
-                                .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
-                                .AsNoTracking()
-                                .OrderBy(x => x.Deadline)
-                                .ToListAsync();
-
-                            var startOfLast24Hours = today.AddDays(-1);
-
-                            var completedComplianceWithinLast24HoursList = await _backendConfigurationDbContext
-                                .Compliances
-                                .Where(x => x.PropertyId == property.Id)
-                                .Where(x => x.WorkflowState == Constants.WorkflowStates.Removed)
-                                .Where(x => x.MicrotingSdkCaseId != 0)
-                                .Where(x => x.UpdatedAt > startOfLast24Hours)
-                                .AsNoTracking()
-                                .OrderBy(x => x.Deadline)
-                                .ToListAsync();
-
-                            foreach (var compliance in completedComplianceWithinLast24HoursList)
-                            {
-                                var sdkCase =
-                                    await _sdkDbContext.Cases.FirstAsync(x => x.Id == compliance.MicrotingSdkCaseId);
-                                if (sdkCase.Status == 100)
-                                {
-                                    complianceList.Add(compliance);
-                                }
-                            }
-
-                            var entities = new List<ComplianceModel>();
-
-                            Log.LogEvent("info: Opgavestatus. Found " + complianceList.Count + " compliances for property: " +
-                                         property.Name);
-                            foreach (var compliance in complianceList)
-                            {
-                                var language = await _sdkDbContext.Languages.FirstAsync(x => x.LanguageCode == "da")
-                                    .ConfigureAwait(false);
-                                var planningNameTranslation = await _itemsPlanningPnDbContext.PlanningNameTranslation
-                                    .SingleOrDefaultAsync(x =>
-                                        x.PlanningId == compliance.PlanningId && x.LanguageId == language.Id)
-                                    .ConfigureAwait(false);
-
-                                if (planningNameTranslation == null)
-                                {
-                                    continue;
-                                }
-
-                                var areaTranslation = await _backendConfigurationDbContext.AreaTranslations
-                                    .SingleOrDefaultAsync(x =>
-                                        x.AreaId == compliance.AreaId && x.LanguageId == language.Id)
-                                    .ConfigureAwait(false);
-
-                                if (areaTranslation == null)
-                                {
-                                    continue;
-                                }
-
-                                var planningSites = await _itemsPlanningPnDbContext.PlanningSites
-                                    .Where(x => x.PlanningId == compliance.PlanningId)
-                                    .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
-                                    .Select(x => x.SiteId)
-                                    .Distinct()
-                                    .ToListAsync().ConfigureAwait(false);
-
-                                var sdkFolderId = await _itemsPlanningPnDbContext.Plannings
-                                    .Where(x => x.Id == compliance.PlanningId)
-                                    .Select(x => x.SdkFolderId)
-                                    .FirstOrDefaultAsync()
-                                    .ConfigureAwait(false);
-
-                                if (sdkFolderId is 0 or null)
-                                {
-                                    // send email to RM about missing folder
-                                    MailHelper.CreateSingleEmailToMultipleRecipients(fromEmailAddress,
-                                        [new EmailAddress("rm@microting.dk")],
-                                        $"Missing folder for compliance: {customerNo} {property.Name}",
-                                        $"Compliance with id: {compliance.Id} is missing a folder",
-                                        $"Compliance with id: {compliance.Id} is missing a folder");
-                                }
-
-                                var sdkFolderName = await _sdkDbContext.FolderTranslations
-                                    .Where(x => x.FolderId == sdkFolderId)
-                                    .Where(x => x.LanguageId == danishLanguage.Id)
-                                    .Select(x => x.Name)
-                                    .FirstOrDefaultAsync() ?? await _itemsPlanningPnDbContext.Plannings
-                                    .Where(x => x.Id == compliance.PlanningId)
-                                    .Select(x => x.SdkFolderName)
-                                    .FirstAsync()
-                                    .ConfigureAwait(false);
-
-                                var sitesList = await _sdkDbContext.Sites.Where(x => planningSites.Contains(x.Id))
-                                    .ToListAsync()
-                                    .ConfigureAwait(false);
-
-                                var responsible = sitesList
-                                    .Select(site => new KeyValuePair<int, string>(site.Id, site.Name))
-                                    .ToList();
-
-                                var complianceModel = new ComplianceModel
-                                {
-                                    CaseId = compliance.MicrotingSdkCaseId,
-                                    CreatedAt = compliance.CreatedAt,
-                                    Deadline = compliance.Deadline.AddDays(-1),
-                                    ComplianceTypeId = null,
-                                    ControlArea = areaTranslation.Name,
-                                    EformId = compliance.MicrotingSdkeFormId,
-                                    Id = compliance.Id,
-                                    ItemName = planningNameTranslation.Name,
-                                    PlanningId = compliance.PlanningId,
-                                    Responsible = responsible,
-                                    FolderName = sdkFolderName,
-                                    WorkflowState = compliance.WorkflowState
-                                };
-
-                                entities.Add(complianceModel);
-                            }
-
-                            var expiredTodayModels = new List<ComplianceModel>();
-                            var expiredComplianceModels = new List<ComplianceModel>();
-                            var expiredLast24HoursModels = new List<ComplianceModel>();
-                            var completedLast24HoursModels = new List<ComplianceModel>();
-                            var expiringIn1Month = new List<ComplianceModel>();
-                            // var expiringIn3Months = new List<ComplianceModel>();
-                            // var expiringIn6Months = new List<ComplianceModel>();
-                            // var expiringIn12Months = new List<ComplianceModel>();
-                            var expiringOver1Month = new List<ComplianceModel>();
-                            var hasCompliances = false;
-
-                            var removed = entities.Where(x => x.WorkflowState == Constants.WorkflowStates.Removed);
-                            foreach (var complianceModel in removed)
-                            {
-                                var sdkCase =
-                                    await _sdkDbContext.Cases.FirstAsync(x => x.Id == complianceModel.CaseId);
-                                complianceModel.Deadline = sdkCase.DoneAtUserModifiable!.Value;
-                                completedLast24HoursModels.Add(complianceModel);
-                                hasCompliances = true;
-                            }
-
-                            var notRemoved = entities.Where(x => x.WorkflowState != Constants.WorkflowStates.Removed);
-
-                            var tomorrow =
-                                new DateTime(DateTime.Now.Year, DateTime.Now.Month, DateTime.Now.Day, 0, 0, 0)
-                                    .AddDays(1);
-                            foreach (var complianceModel in notRemoved)
-                            {
-                                if (complianceModel.Deadline < DateTime.Now.AddDays(-1) &&
-                                    complianceModel.Deadline > DateTime.Now.AddDays(-2))
-                                {
-                                    expiredLast24HoursModels.Add(complianceModel);
-                                    expiredComplianceModels.Add(complianceModel);
-                                    hasCompliances = true;
-                                }
-                                else if (complianceModel.Deadline >= today &&
-                                         complianceModel.Deadline < tomorrow)
-                                {
-                                    expiredTodayModels.Add(complianceModel);
-                                    hasCompliances = true;
-                                }
-                                else if (complianceModel.Deadline < DateTime.Now)
-                                {
-                                    expiredComplianceModels.Add(complianceModel);
-                                    hasCompliances = true;
-                                }
-                                else if (complianceModel.Deadline < DateTime.Now.AddMonths(1))
-                                {
-                                    expiringIn1Month.Add(complianceModel);
-                                    hasCompliances = true;
-                                }
-                                else
-                                {
-                                    expiringOver1Month.Add(complianceModel);
-                                    hasCompliances = true;
-                                }
-                            }
+                            var lists = await BuildStatusEmailListsAsync(property, DateTime.Now, danishLanguage,
+                                fromEmailAddress, customerNo);
+                            var expiredTodayModels = lists.ExpiredToday;
+                            var expiredComplianceModels = lists.Expired;
+                            var expiredLast24HoursModels = lists.ExpiredLast24Hours;
+                            var completedLast24HoursModels = lists.DoneLast24Hours;
+                            var expiringIn1Month = lists.ExpiringIn1Month;
+                            var expiringOver1Month = lists.ExpiringOver1Month;
 
                             var sendGridClient = new SendGridClient(sendGridKey.Value);
                             var assembly = Assembly.GetExecutingAssembly();
@@ -890,6 +723,194 @@ public class SearchListJob : IJob
                 scope.SetExtra("plannedRemovals", outcome.PlannedRemovals);
             },
             skip is ChemicalSyncSkip.PartialFeed or ChemicalSyncSkip.MassRemoval ? SentryLevel.Error : SentryLevel.Warning);
+    }
+
+    /// <summary>The rows of one property's Monday status e-mail, by heading.</summary>
+    internal sealed record StatusEmailLists(
+        List<ComplianceModel> DoneLast24Hours, List<ComplianceModel> ExpiredLast24Hours,
+        List<ComplianceModel> ExpiredToday, List<ComplianceModel> ExpiringIn1Month,
+        List<ComplianceModel> ExpiringOver1Month, List<ComplianceModel> Expired);
+
+    /// <summary>
+    /// Which rounds the Monday status e-mail of <paramref name="property"/> lists, and under which heading,
+    /// as at <paramref name="now"/> (the machine's local time). The rounds are placed by the Compliance's
+    /// Deadline (the shown day); OriginalDate is not read. Moved here unchanged from Execute so it can be
+    /// tested; Execute passes DateTime.Now.
+    /// </summary>
+    internal async Task<StatusEmailLists> BuildStatusEmailListsAsync(Property property, DateTime now,
+        Language danishLanguage, EmailAddress fromEmailAddress, string customerNo)
+    {
+        var today = new DateTime(now.Year, now.Month, now.Day, 0, 0, 0);
+        var complianceList = await _backendConfigurationDbContext.Compliances
+            .Where(x => x.PropertyId == property.Id)
+            .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
+            .AsNoTracking()
+            .OrderBy(x => x.Deadline)
+            .ToListAsync();
+
+        var startOfLast24Hours = today.AddDays(-1);
+
+        var completedComplianceWithinLast24HoursList = await _backendConfigurationDbContext
+            .Compliances
+            .Where(x => x.PropertyId == property.Id)
+            .Where(x => x.WorkflowState == Constants.WorkflowStates.Removed)
+            .Where(x => x.MicrotingSdkCaseId != 0)
+            .Where(x => x.UpdatedAt > startOfLast24Hours)
+            .AsNoTracking()
+            .OrderBy(x => x.Deadline)
+            .ToListAsync();
+
+        foreach (var compliance in completedComplianceWithinLast24HoursList)
+        {
+            var sdkCase =
+                await _sdkDbContext.Cases.FirstAsync(x => x.Id == compliance.MicrotingSdkCaseId);
+            if (sdkCase.Status == 100)
+            {
+                complianceList.Add(compliance);
+            }
+        }
+
+        var entities = new List<ComplianceModel>();
+
+        Log.LogEvent("info: Opgavestatus. Found " + complianceList.Count + " compliances for property: " +
+                     property.Name);
+        foreach (var compliance in complianceList)
+        {
+            var language = await _sdkDbContext.Languages.FirstAsync(x => x.LanguageCode == "da")
+                .ConfigureAwait(false);
+            var planningNameTranslation = await _itemsPlanningPnDbContext.PlanningNameTranslation
+                .SingleOrDefaultAsync(x =>
+                    x.PlanningId == compliance.PlanningId && x.LanguageId == language.Id)
+                .ConfigureAwait(false);
+
+            if (planningNameTranslation == null)
+            {
+                continue;
+            }
+
+            var areaTranslation = await _backendConfigurationDbContext.AreaTranslations
+                .SingleOrDefaultAsync(x =>
+                    x.AreaId == compliance.AreaId && x.LanguageId == language.Id)
+                .ConfigureAwait(false);
+
+            if (areaTranslation == null)
+            {
+                continue;
+            }
+
+            var planningSites = await _itemsPlanningPnDbContext.PlanningSites
+                .Where(x => x.PlanningId == compliance.PlanningId)
+                .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
+                .Select(x => x.SiteId)
+                .Distinct()
+                .ToListAsync().ConfigureAwait(false);
+
+            var sdkFolderId = await _itemsPlanningPnDbContext.Plannings
+                .Where(x => x.Id == compliance.PlanningId)
+                .Select(x => x.SdkFolderId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+
+            if (sdkFolderId is 0 or null)
+            {
+                // send email to RM about missing folder
+                MailHelper.CreateSingleEmailToMultipleRecipients(fromEmailAddress,
+                    [new EmailAddress("rm@microting.dk")],
+                    $"Missing folder for compliance: {customerNo} {property.Name}",
+                    $"Compliance with id: {compliance.Id} is missing a folder",
+                    $"Compliance with id: {compliance.Id} is missing a folder");
+            }
+
+            var sdkFolderName = await _sdkDbContext.FolderTranslations
+                .Where(x => x.FolderId == sdkFolderId)
+                .Where(x => x.LanguageId == danishLanguage.Id)
+                .Select(x => x.Name)
+                .FirstOrDefaultAsync() ?? await _itemsPlanningPnDbContext.Plannings
+                .Where(x => x.Id == compliance.PlanningId)
+                .Select(x => x.SdkFolderName)
+                .FirstAsync()
+                .ConfigureAwait(false);
+
+            var sitesList = await _sdkDbContext.Sites.Where(x => planningSites.Contains(x.Id))
+                .ToListAsync()
+                .ConfigureAwait(false);
+
+            var responsible = sitesList
+                .Select(site => new KeyValuePair<int, string>(site.Id, site.Name))
+                .ToList();
+
+            var complianceModel = new ComplianceModel
+            {
+                CaseId = compliance.MicrotingSdkCaseId,
+                CreatedAt = compliance.CreatedAt,
+                Deadline = compliance.Deadline.AddDays(-1),
+                ComplianceTypeId = null,
+                ControlArea = areaTranslation.Name,
+                EformId = compliance.MicrotingSdkeFormId,
+                Id = compliance.Id,
+                ItemName = planningNameTranslation.Name,
+                PlanningId = compliance.PlanningId,
+                Responsible = responsible,
+                FolderName = sdkFolderName,
+                WorkflowState = compliance.WorkflowState
+            };
+
+            entities.Add(complianceModel);
+        }
+
+        var expiredTodayModels = new List<ComplianceModel>();
+        var expiredComplianceModels = new List<ComplianceModel>();
+        var expiredLast24HoursModels = new List<ComplianceModel>();
+        var completedLast24HoursModels = new List<ComplianceModel>();
+        var expiringIn1Month = new List<ComplianceModel>();
+        // var expiringIn3Months = new List<ComplianceModel>();
+        // var expiringIn6Months = new List<ComplianceModel>();
+        // var expiringIn12Months = new List<ComplianceModel>();
+        var expiringOver1Month = new List<ComplianceModel>();
+
+        var removed = entities.Where(x => x.WorkflowState == Constants.WorkflowStates.Removed);
+        foreach (var complianceModel in removed)
+        {
+            var sdkCase =
+                await _sdkDbContext.Cases.FirstAsync(x => x.Id == complianceModel.CaseId);
+            complianceModel.Deadline = sdkCase.DoneAtUserModifiable!.Value;
+            completedLast24HoursModels.Add(complianceModel);
+        }
+
+        var notRemoved = entities.Where(x => x.WorkflowState != Constants.WorkflowStates.Removed);
+
+        var tomorrow =
+            new DateTime(now.Year, now.Month, now.Day, 0, 0, 0)
+                .AddDays(1);
+        foreach (var complianceModel in notRemoved)
+        {
+            if (complianceModel.Deadline < now.AddDays(-1) &&
+                complianceModel.Deadline > now.AddDays(-2))
+            {
+                expiredLast24HoursModels.Add(complianceModel);
+                expiredComplianceModels.Add(complianceModel);
+            }
+            else if (complianceModel.Deadline >= today &&
+                     complianceModel.Deadline < tomorrow)
+            {
+                expiredTodayModels.Add(complianceModel);
+            }
+            else if (complianceModel.Deadline < now)
+            {
+                expiredComplianceModels.Add(complianceModel);
+            }
+            else if (complianceModel.Deadline < now.AddMonths(1))
+            {
+                expiringIn1Month.Add(complianceModel);
+            }
+            else
+            {
+                expiringOver1Month.Add(complianceModel);
+            }
+        }
+
+        return new StatusEmailLists(completedLast24HoursModels, expiredLast24HoursModels, expiredTodayModels,
+            expiringIn1Month, expiringOver1Month, expiredComplianceModels);
     }
 
     private async Task<string> GenerateComplianceList(List<ComplianceModel> complianceModels, string propertyName)
