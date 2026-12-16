@@ -64,6 +64,11 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
             };
         }
 
+        /// <summary>The deadline instant for a task whose deadline date is its legacy <c>Deadline</c>'s date.</summary>
+        private static DateTime? DueDeadline(AdhocTaskEntity task, DateTime now) =>
+            AdhocReminderEvaluator.DueDeadlineReminderInstant(
+                task, task.Deadline is { } deadline ? DateOnly.FromDateTime(deadline) : null, now);
+
         // --- visible-from reminder -------------------------------------
 
         [Test]
@@ -176,10 +181,10 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
             Assert.Multiple(() =>
             {
                 Assert.That(
-                    AdhocReminderEvaluator.DueDeadlineReminderInstant(due, Friday.AddHours(8)),
+                    DueDeadline(due, Friday.AddHours(8)),
                     Is.EqualTo(Friday.AddHours(8)));
                 Assert.That(
-                    AdhocReminderEvaluator.DueDeadlineReminderInstant(sent, Friday.AddHours(9)),
+                    DueDeadline(sent, Friday.AddHours(9)),
                     Is.Null);
             });
         }
@@ -190,7 +195,7 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
             var task = DeadlineReminderTask(Friday);
 
             Assert.That(
-                AdhocReminderEvaluator.DueDeadlineReminderInstant(task, Friday.AddHours(7)),
+                DueDeadline(task, Friday.AddHours(7)),
                 Is.Null);
         }
 
@@ -200,7 +205,7 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
             var task = DeadlineReminderTask(Friday, lastSentAt: Friday.AddHours(8).AddMinutes(10));
 
             Assert.That(
-                AdhocReminderEvaluator.DueDeadlineReminderInstant(task, Friday.AddDays(3).AddHours(9)),
+                DueDeadline(task, Friday.AddDays(3).AddHours(9)),
                 Is.Null);
         }
 
@@ -210,7 +215,7 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
             var task = DeadlineReminderTask(Friday);
 
             Assert.That(
-                AdhocReminderEvaluator.DueDeadlineReminderInstant(task, Sunday.AddHours(14)),
+                DueDeadline(task, Sunday.AddHours(14)),
                 Is.EqualTo(Friday.AddHours(8)));
         }
 
@@ -225,10 +230,10 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
             Assert.Multiple(() =>
             {
                 Assert.That(
-                    AdhocReminderEvaluator.DueDeadlineReminderInstant(flagOff, Friday.AddHours(9)),
+                    DueDeadline(flagOff, Friday.AddHours(9)),
                     Is.Null);
                 Assert.That(
-                    AdhocReminderEvaluator.DueDeadlineReminderInstant(dateMissing, Friday.AddHours(9)),
+                    DueDeadline(dateMissing, Friday.AddHours(9)),
                     Is.Null);
             });
         }
@@ -242,7 +247,7 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
             var task = DeadlineReminderTask(Saturday, repeat: 1);
 
             Assert.That(
-                AdhocReminderEvaluator.DueDeadlineReminderInstant(task, Saturday.AddHours(9)),
+                DueDeadline(task, Saturday.AddHours(9)),
                 Is.EqualTo(Saturday.AddHours(8)));
         }
 
@@ -254,10 +259,10 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
             Assert.Multiple(() =>
             {
                 Assert.That(
-                    AdhocReminderEvaluator.DueDeadlineReminderInstant(task, Saturday.AddHours(9)),
+                    DueDeadline(task, Saturday.AddHours(9)),
                     Is.Null);
                 Assert.That(
-                    AdhocReminderEvaluator.DueDeadlineReminderInstant(task, Sunday.AddHours(9)),
+                    DueDeadline(task, Sunday.AddHours(9)),
                     Is.Null);
             });
         }
@@ -269,7 +274,7 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
             var nextMonday = Friday.AddDays(3);
 
             Assert.That(
-                AdhocReminderEvaluator.DueDeadlineReminderInstant(task, nextMonday.AddHours(8)),
+                DueDeadline(task, nextMonday.AddHours(8)),
                 Is.EqualTo(nextMonday.AddHours(8)));
         }
 
@@ -284,11 +289,11 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
             {
                 // Same day, later hour: suppressed by today's marker.
                 Assert.That(
-                    AdhocReminderEvaluator.DueDeadlineReminderInstant(task, nextMonday.AddHours(15)),
+                    DueDeadline(task, nextMonday.AddHours(15)),
                     Is.Null);
                 // Next weekday: due again.
                 Assert.That(
-                    AdhocReminderEvaluator.DueDeadlineReminderInstant(task, nextMonday.AddDays(1).AddHours(9)),
+                    DueDeadline(task, nextMonday.AddDays(1).AddHours(9)),
                     Is.EqualTo(nextMonday.AddDays(1).AddHours(8)));
             });
         }
@@ -300,7 +305,7 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
             var nextMonday = Friday.AddDays(3);
 
             Assert.That(
-                AdhocReminderEvaluator.DueDeadlineReminderInstant(task, nextMonday.AddHours(7)),
+                DueDeadline(task, nextMonday.AddHours(7)),
                 Is.Null);
         }
 
@@ -310,8 +315,56 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
             var task = DeadlineReminderTask(Friday, repeat: 1);
 
             Assert.That(
-                AdhocReminderEvaluator.DueDeadlineReminderInstant(task, Monday.AddHours(9)),
+                DueDeadline(task, Monday.AddHours(9)),
                 Is.Null);
+        }
+
+        [Test]
+        public void OneShot_LegacyMarkerGuard_OnlyWithoutDeadlineDate()
+        {
+            // Old code: deadline date = Deadline.Date (Thursday, the UTC date), marker written Thursday 08:05.
+            var thursday = Friday.AddDays(-1);
+            var legacyOnly = DeadlineReminderTask(thursday.AddHours(23), lastSentAt: thursday.AddHours(8).AddMinutes(5));
+            var withDate = DeadlineReminderTask(thursday.AddHours(23), lastSentAt: thursday.AddHours(8).AddMinutes(5));
+            withDate.DeadlineDate = DateOnly.FromDateTime(Friday);
+            var friday = DateOnly.FromDateTime(Friday);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(
+                    AdhocReminderEvaluator.DueDeadlineReminderInstant(legacyOnly, friday, Friday.AddHours(9)),
+                    Is.Null, "the old code's marker counts as sent");
+                Assert.That(
+                    AdhocReminderEvaluator.DueDeadlineReminderInstant(withDate, friday, Friday.AddHours(9)),
+                    Is.EqualTo(Friday.AddHours(8)), "a row with DeadlineDate was never evaluated by the old code");
+            });
+        }
+
+        [Test]
+        public void DeadlineDateParameter_DrivesTheInstant()
+        {
+            // The job passes the tenant-local deadline date (DeadlineDate, or the legacy Deadline read in the
+            // tenant zone); the evaluator no longer reads task.Deadline itself.
+            var legacyMonday = DeadlineReminderTask(Monday);
+            var noLegacy = DeadlineReminderTask(Monday);
+            noLegacy.Deadline = null;
+            var friday = DateOnly.FromDateTime(Friday);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(
+                    AdhocReminderEvaluator.DueDeadlineReminderInstant(legacyMonday, friday, Monday.AddHours(9)),
+                    Is.Null, "the passed Friday wins over the stored Monday");
+                Assert.That(
+                    AdhocReminderEvaluator.DueDeadlineReminderInstant(legacyMonday, friday, Friday.AddHours(8)),
+                    Is.EqualTo(Friday.AddHours(8)));
+                Assert.That(
+                    AdhocReminderEvaluator.DueDeadlineReminderInstant(noLegacy, friday, Friday.AddHours(8)),
+                    Is.EqualTo(Friday.AddHours(8)), "no legacy Deadline is needed");
+                Assert.That(
+                    AdhocReminderEvaluator.DueDeadlineReminderInstant(legacyMonday, null, Friday.AddHours(8)),
+                    Is.Null, "no date, no reminder");
+            });
         }
 
         // --- marker-write policy (ShouldWriteMarker) ---------------------

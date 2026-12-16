@@ -26,6 +26,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using FirebaseAdmin;
 using FirebaseAdmin.Messaging;
@@ -35,9 +36,13 @@ using Microting.EformBackendConfigurationBase.Infrastructure.Data;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities;
 using Microting.EformBackendConfigurationBase.Infrastructure.Enum;
 using Microting.EformBackendConfigurationBase.Infrastructure.Helpers;
+using AdhocDeadline = Microting.EformBackendConfigurationBase.Infrastructure.Helpers.AdhocDeadline;
+using AdhocTimeZone = Microting.EformBackendConfigurationBase.Infrastructure.Helpers.AdhocTimeZone;
 using Sentry;
 using ServiceBackendConfigurationPlugin.Infrastructure.Helpers;
 using ServiceBackendConfigurationPlugin.Infrastructure.SendLog;
+
+[assembly: InternalsVisibleTo("ServiceBackendConfigurationPlugin.Integration.Test")]
 
 namespace ServiceBackendConfigurationPlugin.Scheduler.Jobs;
 
@@ -51,16 +56,25 @@ namespace ServiceBackendConfigurationPlugin.Scheduler.Jobs;
 /// ComplianceOverdueMovementEnabled) — exits quietly when disabled/unset.
 ///
 /// Due evaluation is delegated to <see cref="AdhocReminderEvaluator"/> in
-/// server-local time. Recipients are the SDK Site ids on the task's
-/// non-removed <c>AdhocTaskAssignments</c>, widened to all non-removed
-/// <c>PropertyWorkers</c> of the task's property when
-/// <c>ExecutionRule == 1</c> (everyone). Both of those columns are called
-/// <c>WorkerId</c> but hold an SDK <c>Site.Id</c>. FCM tokens come from
+/// tenant-local wall-clock time: the tenant zone comes from
+/// <c>BackendConfigurationSettings:AdhocTimeZone</c> (base
+/// <c>AdhocTimeZone</c>, fallback Europe/Copenhagen), never the server's own
+/// zone. Only tasks in Status New or InProgress are reminded — not "fordel"
+/// (ToDistribute), Done or Archived. Recipients are the task's effective
+/// recipients (<see cref="RecipientSiteIdsAsync"/>): its non-removed
+/// <c>AdhocTaskAssignments</c> and the live members of its groups, or all
+/// <c>PropertyWorkers</c> of the property when <c>ExecutionRule == 1</c>
+/// (everyone), kept to the property's live workers (and, with access
+/// enforced, those with TaskManagementEnabled). The WorkerId columns hold an
+/// SDK <c>Site.Id</c>. FCM tokens come from
 /// <c>DeviceTokens</c> (AppId == <see cref="AdhocAppId"/>, WorkflowState ==
 /// Created) matched on <c>SdkSiteId</c> — see
 /// <see cref="SelectRecipientTokens"/>.
 ///
-/// Idempotency: the task's <c>Last*ReminderSentAt</c> marker is written per
+/// Idempotency: the task's <c>Last*ReminderSentAt</c> marker (tenant-local
+/// wall clock, the unit the evaluator compares in) is written as a direct
+/// column update — no Version row, no UpdatedAt bump, so a reminder is not a
+/// change the apps' delta sync or the history sees — per
 /// <see cref="AdhocReminderEvaluator.ShouldWriteMarker"/> — only after a send
 /// attempt with no transient failures, and (for one-shot reminders) only when
 /// at least one device was actually delivered to; a one-shot reminder with
@@ -81,10 +95,10 @@ namespace ServiceBackendConfigurationPlugin.Scheduler.Jobs;
 /// </summary>
 public class AdhocReminderJob : IJob
 {
-    private const string FeatureFlagKey =
+    internal const string FeatureFlagKey =
         "BackendConfigurationSettings:AdhocReminderPushEnabled";
 
-    private const string ServiceAccountJsonKey =
+    internal const string ServiceAccountJsonKey =
         "BackendConfigurationSettings:AdhocFirebaseServiceAccountJson";
 
     // Must match the Android notification channel the mobile app creates.
@@ -110,6 +124,8 @@ public class AdhocReminderJob : IJob
     ///    BackendConfiguration.Pn.Integration.Test/DeviceTokenRecipientSeamTests.cs,
     ///    and the app_id the SettingsGrpcService push-token endpoint persists;
     ///  - flutter-adhoc — the app_id the client sends when registering;
+    ///  - eform-backendconfiguration-plugin — <c>AdhocNotificationOutbox.AdhocAppId</c>, the token filter of the
+    ///    SubmittedToLeaders trigger and the app_id whose UserNotificationPreferences this service reads;
     ///  - this constant.
     /// </summary>
     public const string AdhocAppId = "adhoc";
@@ -127,33 +143,57 @@ public class AdhocReminderJob : IJob
     private static bool _missingCredentialsLogged;
 
     // A one-shot reminder whose sites have no device retries every hour; its zero-device dispatch is
-    // logged once per UTC day per task and kind (dashboards count dispatch rows as sends).
+    // logged once per day per task and kind (dashboards count dispatch rows as sends).
     private static readonly DailyOnceGate<(int TaskId, bool IsDeadline)> ZeroDeviceLogGate = new();
 
+    /// <summary>§7.4: TaskManagementEnabled = false keeps a worker out of the recipients while this is on.</summary>
+    internal const string AccessEnforcedKey = "BackendConfigurationSettings:AdhocAccessEnforced";
+
     private readonly BackendConfigurationDbContextHelper _dbContextHelper;
+    private readonly IAdhocReminderSender _sender;
+    private readonly TimeProvider _time;
+    private readonly IAdhocGroupMembers _groups;
     private readonly BackgroundSendLog _sendLog;
 
+    /// <summary>
+    /// <paramref name="time"/> is read as <see cref="TimeProvider.GetUtcNow"/> and converted into the
+    /// tenant zone; the server's local zone is never used. Production passes <see cref="TimeProvider.System"/>
+    /// (registered by ChemicalJobsInstaller). Tests pass a fixed clock and a fake sender.
+    /// </summary>
     /// <param name="sendLog">The push-notification send log; null logs nothing.</param>
-    public AdhocReminderJob(BackendConfigurationDbContextHelper dbContextHelper, INotificationSendLog sendLog = null)
+    public AdhocReminderJob(
+        BackendConfigurationDbContextHelper dbContextHelper, IAdhocReminderSender sender, TimeProvider time,
+        IAdhocGroupMembers groups, INotificationSendLog sendLog = null)
     {
         _dbContextHelper = dbContextHelper;
+        _sender = sender;
+        _time = time;
+        _groups = groups;
         _sendLog = BackgroundSendLog.For(sendLog);
     }
 
     /// <summary>
     /// Whether a reminder's send-log dispatches are written: always when a site had a device; a send with
-    /// no device at all only the first time that day for this task and kind (the job's server-local day).
+    /// no device at all only the first time that day for this task and kind (the job's tenant-local day).
     /// </summary>
     internal static bool ShouldLog(
         NotificationDispatchSet dispatches, int taskId, bool isDeadline, DateTime now,
         DailyOnceGate<(int TaskId, bool IsDeadline)> zeroDeviceGate) =>
         !dispatches.HasNoDevices || zeroDeviceGate.TryPass((taskId, isDeadline), now);
 
-    /// <summary>The visible title and body of a due reminder, and the date it is about (deadline or
-    /// visible-from; due evaluation guarantees it is set).</summary>
-    internal static (string Title, string Body, DateTime Date) ReminderText(AdhocTaskEntity task, bool isDeadlineReminder)
+    /// <summary>
+    /// The visible title and body of a due reminder, and the date it is about (deadline or visible-from;
+    /// due evaluation guarantees it is set). A deadline reminder shows <paramref name="deadlineDate"/>, the
+    /// tenant-local date the job resolves; without it the task's DeadlineDate, else the calendar date of
+    /// its legacy Deadline.
+    /// </summary>
+    internal static (string Title, string Body, DateTime Date) ReminderText(
+        AdhocTaskEntity task, bool isDeadlineReminder, DateOnly? deadlineDate = null)
     {
-        var date = isDeadlineReminder ? task.Deadline!.Value : task.VisibleFrom!.Value;
+        var date = isDeadlineReminder
+            ? (deadlineDate ?? task.DeadlineDate ?? DateOnly.FromDateTime(task.Deadline!.Value))
+            .ToDateTime(TimeOnly.MinValue)
+            : task.VisibleFrom!.Value;
         var title = string.IsNullOrWhiteSpace(task.Title) ? "Opgave" : task.Title;
         var body = isDeadlineReminder
             ? $"Påmindelse: Opgaven har deadline {date:dd-MM-yyyy}"
@@ -189,7 +229,8 @@ public class AdhocReminderJob : IJob
         }
     }
 
-    private async Task ExecuteInner()
+    // Internal so AdhocReminderJobTests can run the tick without Execute's catch-all.
+    internal async Task ExecuteInner()
     {
         await using var db = _dbContextHelper.GetDbContext();
 
@@ -200,29 +241,33 @@ public class AdhocReminderJob : IJob
             return;
         }
 
-        // Reminder instants are defined in server-local time by design
-        // (Europe/Copenhagen deployments).
-        var now = DateTime.Now;
+        // Reminder instants are tenant-local wall clock (spec §8).
+        var zone = await AdhocTimeZone.ResolveAsync(db);
+        var now = TimeZoneInfo.ConvertTimeFromUtc(_time.GetUtcNow().UtcDateTime, zone);
 
+        // Status decides; Completed/Archived stay as a guard for rows old builds changed without moving Status.
         var candidates = await db.AdhocTasks
             .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
+            .Where(x => x.Status == AdhocTaskStatus.New || x.Status == AdhocTaskStatus.InProgress)
             .Where(x => !x.Completed)
             .Where(x => !x.Archived)
             .Where(x => (x.VisibleReminder && x.VisibleFrom != null)
-                        || (x.DeadlineReminder && x.Deadline != null))
+                        || (x.DeadlineReminder && (x.Deadline != null || x.DeadlineDate != null)))
             .ToListAsync();
 
-        var dueReminders = new List<(AdhocTaskEntity Task, bool IsDeadline)>();
+        var dueReminders = new List<(AdhocTaskEntity Task, DateOnly? DeadlineDate)>();
         foreach (var task in candidates)
         {
             if (AdhocReminderEvaluator.DueVisibleReminderInstant(task, now) != null)
             {
-                dueReminders.Add((task, false));
+                dueReminders.Add((task, null));
             }
 
-            if (AdhocReminderEvaluator.DueDeadlineReminderInstant(task, now) != null)
+            var deadlineDate = task.DeadlineDate
+                               ?? (task.Deadline is { } deadline ? AdhocDeadline.FromLegacy(deadline, zone) : null);
+            if (AdhocReminderEvaluator.DueDeadlineReminderInstant(task, deadlineDate, now) != null)
             {
-                dueReminders.Add((task, true));
+                dueReminders.Add((task, deadlineDate));
             }
         }
 
@@ -248,16 +293,16 @@ public class AdhocReminderJob : IJob
 
         _missingCredentialsLogged = false;
 
-        var messaging = EnsureAdhocMessaging(serviceAccountJson);
+        _sender.Prepare(serviceAccountJson);
 
         // Send log: collected per reminder, written once every reminder's marker is saved (a slow log
         // never holds a send or a marker back); a send that threw is still logged.
         var dispatches = new List<NotificationDispatchSet>();
-        foreach (var (task, isDeadline) in dueReminders)
+        foreach (var (task, deadlineDate) in dueReminders)
         {
             try
             {
-                await SendReminderForTask(db, messaging, task, isDeadline, now, dispatches);
+                await SendReminderForTask(db, serviceAccountJson, task, deadlineDate, now, dispatches);
             }
             catch (Exception e)
             {
@@ -334,37 +379,20 @@ public class AdhocReminderJob : IJob
                && outcomes.All(x => x == MessagingErrorCode.SenderIdMismatch);
     }
 
-    private static async Task SendReminderForTask(
-        BackendConfigurationPnDbContext db, FirebaseMessaging messaging,
-        AdhocTaskEntity task, bool isDeadlineReminder, DateTime now, List<NotificationDispatchSet> sendLog)
+    private async Task SendReminderForTask(
+        BackendConfigurationPnDbContext db, string serviceAccountJson,
+        AdhocTaskEntity task, DateOnly? deadlineDate, DateTime now, List<NotificationDispatchSet> sendLog)
     {
+        // A deadline reminder carries its resolved tenant-local date; a visible-from reminder carries none.
+        var isDeadlineReminder = deadlineDate != null;
+
         // PropertyWorker.WorkerId and AdhocTaskAssignment.WorkerId are both
         // named for the worker but hold an SDK Site.Id — the same value
         // DeviceToken.SdkSiteId holds (see Core.cs, which looks a
         // PropertyWorker up as sdkDbContext.Sites.Single(x => x.Id ==
         // propertyWorker.WorkerId)). Naming the local for the value it
         // carries, not the column it came from, keeps the join below honest.
-        List<int> sdkSiteIds;
-        if (task.ExecutionRule == 1)
-        {
-            // 1 = everyone: all workers of the task's property.
-            sdkSiteIds = await db.PropertyWorkers
-                .Where(x => x.PropertyId == task.PropertyId)
-                .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
-                .Select(x => x.WorkerId)
-                .Distinct()
-                .ToListAsync();
-        }
-        else
-        {
-            sdkSiteIds = await db.AdhocTaskAssignments
-                .Where(x => x.AdhocTaskId == task.Id)
-                .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
-                .Select(x => x.WorkerId)
-                .Distinct()
-                .ToListAsync();
-        }
-
+        var sdkSiteIds = await RecipientSiteIdsAsync(db, task);
         var tokens = sdkSiteIds.Count == 0
             ? new List<DeviceToken>()
             : await SelectRecipientTokens(db.DeviceTokens, sdkSiteIds).ToListAsync();
@@ -373,7 +401,7 @@ public class AdhocReminderJob : IJob
         var transientFailures = 0;
 
         // The same title and body go into the FCM messages below and onto the send log.
-        var (title, body, reminderDate) = ReminderText(task, isDeadlineReminder);
+        var (title, body, reminderDate) = ReminderText(task, isDeadlineReminder, deadlineDate);
         var dispatches = SendLogDispatches(task, title, body, reminderDate, sdkSiteIds, tokens);
         if (ShouldLog(dispatches, task.Id, isDeadlineReminder, now, ZeroDeviceLogGate))
         {
@@ -415,10 +443,11 @@ public class AdhocReminderJob : IJob
             for (var offset = 0; offset < messages.Count; offset += FcmBatchLimit)
             {
                 var chunk = messages.Skip(offset).Take(FcmBatchLimit).ToList();
-                var batch = await dispatches.CallAsync(() => messaging.SendEachAsync(chunk), tokens.Skip(offset));
+                var responses = await dispatches.CallAsync(
+                    () => _sender.SendEachAsync(serviceAccountJson, chunk), tokens.Skip(offset));
 
-                var outcomes = batch.Responses
-                    .Select(x => x.IsSuccess ? null : x.Exception?.MessagingErrorCode)
+                var outcomes = responses
+                    .Select(x => x.Success ? null : x.ErrorCode)
                     .ToList();
 
                 if (IsCredentialFaultBatch(outcomes))
@@ -435,9 +464,9 @@ public class AdhocReminderJob : IJob
                     continue;
                 }
 
-                for (var i = 0; i < batch.Responses.Count; i++)
+                for (var i = 0; i < responses.Count; i++)
                 {
-                    if (batch.Responses[i].IsSuccess)
+                    if (responses[i].Success)
                     {
                         deliveredCount++;
                         dispatches.Accepted(tokens[offset + i]);
@@ -516,16 +545,16 @@ public class AdhocReminderJob : IJob
             return;
         }
 
+        // A direct column update: a reminder is not an edit, so no Version row and no UpdatedAt bump.
+        var taskRow = db.AdhocTasks.Where(x => x.Id == task.Id);
         if (isDeadlineReminder)
         {
-            task.LastDeadlineReminderSentAt = now;
+            await taskRow.ExecuteUpdateAsync(s => s.SetProperty(x => x.LastDeadlineReminderSentAt, now));
         }
         else
         {
-            task.LastVisibleReminderSentAt = now;
+            await taskRow.ExecuteUpdateAsync(s => s.SetProperty(x => x.LastVisibleReminderSentAt, now));
         }
-
-        await task.Update(db);
 
         if (deliveredCount > 0)
         {
@@ -541,6 +570,55 @@ public class AdhocReminderJob : IJob
                 $"warn: AdhocReminderJob - 0 recipients for weekday-repeat deadline reminder " +
                 $"on task {task.Id}; today's slot marked done, next attempt next weekday");
         }
+    }
+
+    /// <summary>
+    /// The task's effective recipients (spec §13.3, decision J6) - the plugin's EffectiveRecipientsAsync: explicit
+    /// sites ∪ live group members on the property ∪ every property worker when ExecutionRule is everyone (1), all
+    /// intersected with the live PropertyWorkers of the property, which skip TaskManagementEnabled = false while
+    /// AdhocAccessEnforced is on.
+    /// </summary>
+    internal Task<List<int>> RecipientSiteIdsAsync(BackendConfigurationPnDbContext db, AdhocTaskEntity task) =>
+        RecipientSiteIdsAsync(db, task, _groups);
+
+    /// <inheritdoc cref="RecipientSiteIdsAsync(BackendConfigurationPnDbContext, AdhocTaskEntity)"/>
+    /// <remarks>Shared with <see cref="AdhocOverdueScanner"/>: the Overdue push goes to the reminder recipients.</remarks>
+    internal static async Task<List<int>> RecipientSiteIdsAsync(BackendConfigurationPnDbContext db,
+        AdhocTaskEntity task, IAdhocGroupMembers groups)
+    {
+        var enforcedValue = (await db.PluginConfigurationValues.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Name == AccessEnforcedKey))?.Value;
+        var enforced = bool.TryParse(enforcedValue?.Trim(), out var on) && on;
+
+        var propertyWorkers = (await db.PropertyWorkers.AsNoTracking()
+                .LiveOnProperty(task.PropertyId, enforced)
+                .Select(x => x.WorkerId)
+                .ToListAsync())
+            .ToHashSet();
+        if (task.ExecutionRule == 1)
+        {
+            return propertyWorkers.ToList();
+        }
+
+        var recipients = (await db.AdhocTaskAssignments.AsNoTracking()
+                .Where(x => x.AdhocTaskId == task.Id)
+                .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
+                .Select(x => x.WorkerId)
+                .ToListAsync())
+            .ToHashSet();
+        var groupIds = await db.AdhocTaskGroupAssignments.AsNoTracking()
+            .Where(x => x.AdhocTaskId == task.Id)
+            .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
+            .Select(x => x.WorkerTagId)
+            .Distinct()
+            .ToListAsync();
+        if (groupIds.Count > 0)
+        {
+            recipients.UnionWith(await groups.LiveMemberSiteIdsOnPropertyAsync(groupIds, task.PropertyId, db));
+        }
+
+        recipients.IntersectWith(propertyWorkers);
+        return recipients.ToList();
     }
 
     /// <summary>

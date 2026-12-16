@@ -81,6 +81,7 @@ public class Core : ISdkEventHandler
     private static int _numberOfWorkers = 1;
     private BackendConfigurationPnDbContext _dbContext;
     private Timer _scheduleTimer;
+    private Timer _adhocNotificationTimer;
     private Timer _driveScheduleTimer;
     private TaskReminderDeliveryLoop _taskReminderLoop;
     private NotificationSendLogPurge _sendLogPurge;
@@ -261,14 +262,12 @@ public class Core : ISdkEventHandler
                 _coreStatChanging = false;
 
                 StartSdkCoreSqlOnly(sdkConnectionString);
-                Console.WriteLine($"Connection string: {sdkConnectionString}");
 
                 var rabbitmqHost = _sdkCore.GetSdkSetting(Settings.rabbitMqHost).GetAwaiter().GetResult();
                 Console.WriteLine($"info: rabbitmqHost: {rabbitmqHost}");
                 var rabbitMqUser = _sdkCore.GetSdkSetting(Settings.rabbitMqUser).GetAwaiter().GetResult();
                 Console.WriteLine($"info: rabbitMqUser: {rabbitMqUser}");
                 var rabbitMqPassword = _sdkCore.GetSdkSetting(Settings.rabbitMqPassword).GetAwaiter().GetResult();
-                Console.WriteLine($"info: rabbitMqPassword: {rabbitMqPassword}");
 
                 // var rabbitmqHost = connectionString.Contains("frontend")
                 //     ? $"frontend-{dbPrefix}-rabbitmq"
@@ -313,7 +312,21 @@ public class Core : ISdkEventHandler
                     , new RebusInstaller(dbPrefix, connectionString, _maxParallelism, _numberOfWorkers, rabbitMqUser, rabbitMqPassword, rabbitmqHost)
                 );
                 _container.Register(Component.For<SearchListJob>());
+                _container.Register(Component.For<IAdhocReminderSender>().ImplementedBy<FirebaseAdhocReminderSender>());
+                _container.Register(Component.For<IAdhocGroupMembers>()
+                    .Instance(new SdkAdhocGroupMembers(_sdkCore)));
+                _container.Register(Component.For<IAdhocSiteLanguages>()
+                    .Instance(new SdkAdhocSiteLanguages(_sdkCore)));
                 _container.Register(Component.For<AdhocReminderJob>());
+                _container.Register(Component.For<AdhocOverdueScanner>());
+                // Leader e-mail (phase 4): the tenant's SendGrid key, as the chemical digest reads it.
+                _container.Register(Component.For<IAdhocEmailSender>().Instance(new SendGridAdhocEmailSender(
+                    () => _baseDbContext.ConfigurationValues
+                        .Where(x => x.Id == SendGridChemicalEmailSender.SendGridKeyId)
+                        .Select(x => x.Value)
+                        .FirstOrDefault(),
+                    SendGridAdhocEmailSender.SendWithSendGridAsync)));
+                _container.Register(Component.For<AdhocNotificationJob>());
                 _container.Register(Component.For<TailBiteDailyJob>());
                 _container.Register(Component.For<DriveChannelRenewalJob>());
                 _container.Register(Component.For<DriveTokenKeepaliveJob>());
@@ -568,6 +581,15 @@ public class Core : ISdkEventHandler
         }
 
         _scheduleTimer = new Timer(Callback, null, TimeSpan.Zero, TimeSpan.FromMinutes(60));
+
+        // Adhoc push outbox (spec §15): the plugin queues AdhocNotifications rows with each dispatch, reassign and
+        // completion; this drains them every minute. Execute catches everything itself and the ticks do not overlap;
+        // the job is resolved here, so a wiring fault surfaces at start-up and not inside the async void callback.
+        var adhocNotificationJob = _container.Resolve<AdhocNotificationJob>();
+        async void AdhocNotificationCallback(object x) => await adhocNotificationJob.Execute();
+
+        _adhocNotificationTimer = new Timer(
+            AdhocNotificationCallback, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
 
         // Google Drive integration (PR-6): one daily timer fires the
         // channel-renewal, reconcile, and keep-alive jobs sequentially.
