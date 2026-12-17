@@ -845,7 +845,7 @@ public class SearchListJob : IJob
             if (responsible.Count == 0 && planningSites.Count == 0 &&
                 controlGroupNames.TryGetValue(compliance.PlanningId, out var groupName))
             {
-                responsible = [new KeyValuePair<int, string>(0, groupName)];
+                responsible = [new KeyValuePair<int, string>(0, System.Net.WebUtility.HtmlEncode(groupName))];
             }
 
             var complianceModel = new ComplianceModel

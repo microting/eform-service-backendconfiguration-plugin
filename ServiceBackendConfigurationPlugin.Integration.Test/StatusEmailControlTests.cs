@@ -123,4 +123,19 @@ public class StatusEmailControlTests
         var row = (await StatusEmailSeed.ListsAsync(property, FixedNow)).Expired.Single();
         Assert.That(row.Responsible.Single(), Is.EqualTo(new System.Collections.Generic.KeyValuePair<int, string>(0, "Marken")));
     }
+
+    [Test]
+    public async Task GroupName_IsHtmlEncoded()
+    {
+        const string name = "Team <b>&amp; Co</b>";
+        var property = await StatusEmailSeed.PropertyAsync("Gård kodning");
+        var group = await StatusEmailSeed.TagAsync(name);
+        var control = await StatusEmailSeed.TaskAsync(property, "Kontrol kodning", null);
+        await StatusEmailSeed.LinkAsControlAsync(property, control, group, ControlState.Running);
+        await StatusEmailSeed.RoundAsync(property, control, "Kontrol kodning", FixedNow.Date.AddDays(-2));
+
+        var row = (await StatusEmailSeed.ListsAsync(property, FixedNow)).Expired.Single();
+
+        Assert.That(row.Responsible.Single().Value, Is.EqualTo("Team &lt;b&gt;&amp;amp; Co&lt;/b&gt;"));
+    }
 }
