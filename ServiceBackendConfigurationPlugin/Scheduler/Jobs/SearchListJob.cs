@@ -770,6 +770,8 @@ public class SearchListJob : IJob
             }
         }
 
+        var controlGroupNames = await ControlGroupNamesAsync(property.Id);
+
         var entities = new List<ComplianceModel>();
 
         Log.LogEvent("info: Opgavestatus. Found " + complianceList.Count + " compliances for property: " +
@@ -838,6 +840,13 @@ public class SearchListJob : IJob
             var responsible = sitesList
                 .Select(site => new KeyValuePair<int, string>(site.Id, site.Name))
                 .ToList();
+
+            // A control's task has no sites, only a worker group: name the group instead of a blank column.
+            if (responsible.Count == 0 && planningSites.Count == 0 &&
+                controlGroupNames.TryGetValue(compliance.PlanningId, out var groupName))
+            {
+                responsible = [new KeyValuePair<int, string>(0, groupName)];
+            }
 
             var complianceModel = new ComplianceModel
             {
@@ -911,6 +920,50 @@ public class SearchListJob : IJob
 
         return new StatusEmailLists(completedLast24HoursModels, expiredLast24HoursModels, expiredTodayModels,
             expiringIn1Month, expiringOver1Month, expiredComplianceModels);
+    }
+
+    /// <summary>
+    /// The worker group's name by items-planning planning id, for the controls of <paramref name="propertyId"/>
+    /// (tasks with a live ControlTaskLinks row). The group is the task's live one, so a group changed in
+    /// "Planlægning" shows. Empty, and no tag is looked up, for a property without controls.
+    /// </summary>
+    private async Task<Dictionary<int, string>> ControlGroupNamesAsync(int propertyId)
+    {
+        var links = await _backendConfigurationDbContext.ControlTaskLinks
+            .Where(x => x.PropertyId == propertyId)
+            .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
+            .Where(x => x.ItemPlanningId > 0)
+            .Select(x => new { x.ItemPlanningId, x.AreaRulePlanningId })
+            .ToListAsync();
+        if (links.Count == 0)
+        {
+            return new Dictionary<int, string>();
+        }
+
+        var areaRulePlanningIds = links.Select(x => x.AreaRulePlanningId).Distinct().ToList();
+        var groupTagIds = await _backendConfigurationDbContext.AreaRulePlanningWorkerTags
+            .Where(x => areaRulePlanningIds.Contains(x.AreaRulePlanningId))
+            .Where(x => x.WorkflowState != Constants.WorkflowStates.Removed)
+            .OrderBy(x => x.Id)
+            .Select(x => new { x.AreaRulePlanningId, x.TagId })
+            .ToListAsync();
+        var tagIds = groupTagIds.Select(x => x.TagId).Distinct().ToList();
+        var tagNames = await _sdkDbContext.Tags
+            .Where(x => tagIds.Contains(x.Id))
+            .Select(x => new { x.Id, x.Name })
+            .ToDictionaryAsync(x => x.Id, x => x.Name);
+
+        var result = new Dictionary<int, string>();
+        foreach (var link in links)
+        {
+            var tag = groupTagIds.FirstOrDefault(x => x.AreaRulePlanningId == link.AreaRulePlanningId);
+            if (tag != null && tagNames.TryGetValue(tag.TagId, out var name))
+            {
+                result.TryAdd(link.ItemPlanningId, name);
+            }
+        }
+
+        return result;
     }
 
     private async Task<string> GenerateComplianceList(List<ComplianceModel> complianceModels, string propertyName)
