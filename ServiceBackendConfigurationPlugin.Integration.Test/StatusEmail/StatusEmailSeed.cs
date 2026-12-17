@@ -104,10 +104,11 @@ internal static class StatusEmailSeed
     }
 
     /// <summary>
-    /// A weekly task named <paramref name="name"/> in the folder "Stalde": on <paramref name="siteId"/> when
+    /// A weekly task named <paramref name="name"/> in the folder <paramref name="folderName"/>: on <paramref name="siteId"/> when
     /// given, otherwise team-only (no planning site).
     /// </summary>
-    public static async Task<SeededTask> TaskAsync(BackendProperty property, string name, int? siteId)
+    public static async Task<SeededTask> TaskAsync(BackendProperty property, string name, int? siteId,
+        string folderName = "Stalde")
     {
         int languageId;
         int formId;
@@ -116,11 +117,11 @@ internal static class StatusEmailSeed
         {
             languageId = await DanishIdAsync(sdk);
             var form = new CheckList { OriginalId = Guid.NewGuid().ToString("N") };
-            var folder = new Folder { Name = "Stalde" };
+            var folder = new Folder { Name = folderName };
             sdk.CheckLists.Add(form);
             sdk.Folders.Add(folder);
             await sdk.SaveChangesAsync();
-            sdk.FolderTranslations.Add(new FolderTranslation { FolderId = folder.Id, LanguageId = languageId, Name = "Stalde" });
+            sdk.FolderTranslations.Add(new FolderTranslation { FolderId = folder.Id, LanguageId = languageId, Name = folderName });
             await sdk.SaveChangesAsync();
             (formId, folderId) = (form.Id, folder.Id);
         }
@@ -132,7 +133,7 @@ internal static class StatusEmailSeed
             {
                 RepeatEvery = 1, RepeatType = RepeatType.Week, DayOfWeek = DayOfWeek.Monday, Enabled = true,
                 StartDate = new DateTime(2026, 1, 5), RelatedEFormId = formId, SdkFolderId = folderId,
-                SdkFolderName = "Stalde",
+                SdkFolderName = folderName,
             };
             itemsPlanning.Plannings.Add(planning);
             await itemsPlanning.SaveChangesAsync();
