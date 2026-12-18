@@ -514,7 +514,7 @@ public class SearchListJob : IJob
                             DateTime utcTime = DateTime.UtcNow;
                             DateTime copenhagenTime = TimeZoneInfo.ConvertTimeFromUtc(utcTime, copenhagenTimeZone);
                             newHtml = newHtml.Replace("{{dato}}", copenhagenTime.ToString("dd-MM-yyyy HH:mm:ss"));
-                            newHtml = newHtml.Replace("{{emailaddresses}}", property.MainMailAddress);
+                            newHtml = newHtml.Replace("{{emailaddresses}}", EncodeName(property.MainMailAddress));
 
                             // if (DateTime.Now.DayOfWeek == DayOfWeek.Thursday && hasCompliances)
                             // {
@@ -539,7 +539,7 @@ public class SearchListJob : IJob
 
                             List<Attachment> attachments = new List<Attachment>();
 
-                            newHtml = newHtml.Replace("{{customerNo}}", customerNo);
+                            newHtml = newHtml.Replace("{{customerNo}}", EncodeName(customerNo));
                             newHtml = newHtml.Replace("{{numberOfExpiredTasks}}",
                                 expiredComplianceModels.Count.ToString());
 

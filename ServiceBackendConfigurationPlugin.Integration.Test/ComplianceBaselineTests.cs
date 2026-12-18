@@ -75,8 +75,8 @@ public class ComplianceBaselineTests : LiveFeedTestBase
     // ---------- the Monday e-mail ----------
 
     /// <summary>
-    /// SUSPECT: names go into the HTML unescaped, so a name containing &lt; or &amp; is read as markup by
-    /// the mail client. Recorded with "Nord &amp; Syd" and "Kontrol &lt;daglig&gt;".
+    /// Names are HTML-encoded in the email, so a name containing &lt; or &amp; shows as text in the
+    /// mail client. Recorded with "Nord &amp; Syd" and "Kontrol &lt;daglig&gt;".
     /// </summary>
     [Test]
     public async Task MondayEmail_Rows_AreIdentical()
@@ -91,15 +91,15 @@ public class ComplianceBaselineTests : LiveFeedTestBase
         Assert.That(html, Is.EqualTo("""
             <tr valign="top">
             <td width="99"style="border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in"><p align="left" style="orphans: 2; widows: 2"><span>71</span></p></td>
-            <td width="99"style="border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in"><p align="left" style="orphans: 2; widows: 2"><span>Nord & Syd</span></p></td>
+            <td width="99"style="border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in"><p align="left" style="orphans: 2; widows: 2"><span>Nord &amp; Syd</span></p></td>
             <td width="99"style="border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in"><p align="left" style="orphans: 2; widows: 2"><span>Stalde</span></p></td>
-            <td width="99"style="border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in"><p align="left" style="orphans: 2; widows: 2"><span>Kontrol <daglig></span></p></td>
+            <td width="99"style="border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in"><p align="left" style="orphans: 2; widows: 2"><span>Kontrol &lt;daglig&gt;</span></p></td>
             <td width="99"style="border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in"><p align="left" style="orphans: 2; widows: 2"><span>Worker A<br>Worker B<br></span></p></td>
             <td width="99"style="border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in"><p align="left" style="orphans: 2; widows: 2"><span>31-12-2026</span></p></td>
             </tr>
             <tr valign="top">
             <td width="99"style="border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in"><p align="left" style="orphans: 2; widows: 2"><span>72</span></p></td>
-            <td width="99"style="border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in"><p align="left" style="orphans: 2; widows: 2"><span>Nord & Syd</span></p></td>
+            <td width="99"style="border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in"><p align="left" style="orphans: 2; widows: 2"><span>Nord &amp; Syd</span></p></td>
             <td width="99"style="border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in"><p align="left" style="orphans: 2; widows: 2"><span>Marker</span></p></td>
             <td width="99"style="border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in"><p align="left" style="orphans: 2; widows: 2"><span>Tjek pumpe</span></p></td>
             <td width="99"style="border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in"><p align="left" style="orphans: 2; widows: 2"><span>Worker C<br></span></p></td>
