@@ -508,13 +508,13 @@ public class SearchListJob : IJob
 
 
                             var newHtml = html;
-                            newHtml = newHtml.Replace("{{propertyName}}", property.Name);
+                            newHtml = newHtml.Replace("{{propertyName}}", EncodeName(property.Name));
                             TimeZoneInfo copenhagenTimeZone =
                                 TimeZoneInfo.FindSystemTimeZoneById("Central European Standard Time");
                             DateTime utcTime = DateTime.UtcNow;
                             DateTime copenhagenTime = TimeZoneInfo.ConvertTimeFromUtc(utcTime, copenhagenTimeZone);
                             newHtml = newHtml.Replace("{{dato}}", copenhagenTime.ToString("dd-MM-yyyy HH:mm:ss"));
-                            newHtml = newHtml.Replace("{{emailaddresses}}", property.MainMailAddress);
+                            newHtml = newHtml.Replace("{{emailaddresses}}", EncodeName(property.MainMailAddress));
 
                             // if (DateTime.Now.DayOfWeek == DayOfWeek.Thursday && hasCompliances)
                             // {
@@ -539,7 +539,7 @@ public class SearchListJob : IJob
 
                             List<Attachment> attachments = new List<Attachment>();
 
-                            newHtml = newHtml.Replace("{{customerNo}}", customerNo);
+                            newHtml = newHtml.Replace("{{customerNo}}", EncodeName(customerNo));
                             newHtml = newHtml.Replace("{{numberOfExpiredTasks}}",
                                 expiredComplianceModels.Count.ToString());
 
@@ -838,14 +838,14 @@ public class SearchListJob : IJob
                 .ConfigureAwait(false);
 
             var responsible = sitesList
-                .Select(site => new KeyValuePair<int, string>(site.Id, site.Name))
+                .Select(site => new KeyValuePair<int, string>(site.Id, EncodeName(site.Name)))
                 .ToList();
 
             // A control's task has no sites, only a worker group: name the group instead of a blank column.
             if (responsible.Count == 0 && planningSites.Count == 0 &&
                 controlGroupNames.TryGetValue(compliance.PlanningId, out var groupName))
             {
-                responsible = [new KeyValuePair<int, string>(0, System.Net.WebUtility.HtmlEncode(groupName))];
+                responsible = [new KeyValuePair<int, string>(0, EncodeName(groupName))];
             }
 
             var complianceModel = new ComplianceModel
@@ -966,7 +966,16 @@ public class SearchListJob : IJob
         return result;
     }
 
-    private async Task<string> GenerateComplianceList(List<ComplianceModel> complianceModels, string propertyName)
+    /// <summary>
+    /// Encodes only &, <, > and " for the HTML body. WebUtility.HtmlEncode would also turn æ, ø and å into numeric entities.
+    /// </summary>
+    internal static string EncodeName(string name) => name?
+        .Replace("&", "&amp;")
+        .Replace("<", "&lt;")
+        .Replace(">", "&gt;")
+        .Replace("\"", "&quot;");
+
+    internal async Task<string> GenerateComplianceList(List<ComplianceModel> complianceModels, string propertyName)
     {
         string result = "";
 
@@ -988,17 +997,17 @@ public class SearchListJob : IJob
                       "<td width=\"99\"" +
                       "style=\"border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in\">" +
                       "<p align=\"left\" style=\"orphans: 2; widows: 2\">" +
-                      $"<span>{propertyName}</span></p>" +
+                      $"<span>{EncodeName(propertyName)}</span></p>" +
                       "</td>" +
                       "<td width=\"99\"" +
                       "style=\"border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in\">" +
                       "<p align=\"left\" style=\"orphans: 2; widows: 2\">" +
-                      $"<span>{complianceModel.FolderName}</span></p>" +
+                      $"<span>{EncodeName(complianceModel.FolderName)}</span></p>" +
                       "</td>" +
                       "<td width=\"99\"" +
                       "style=\"border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in\">" +
                       "<p align=\"left\" style=\"orphans: 2; widows: 2\">" +
-                      $"<span>{complianceModel.ItemName}</span></p>" +
+                      $"<span>{EncodeName(complianceModel.ItemName)}</span></p>" +
                       "</td><td width=\"99\"" +
                       "style=\"border-left: 1px solid #000000; border-right: 1px solid #000000; border-bottom: 1px solid #000000;  padding: 0 0.08in\">" +
                       "<p align=\"left\" style=\"orphans: 2; widows: 2\">" +
