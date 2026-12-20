@@ -70,7 +70,7 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
         private static (List<TailBiteOutbreak> Outbreaks, List<TailBiteRiskAssessment> Assessments,
             List<TailBiteAssessmentAction> Actions) Chain(params int[] propertyIds) =>
         (
-            propertyIds.Select(id => new TailBiteOutbreak { Id = id, PropertyId = id, LocationId = 10 + id, WorkflowState = Created }).ToList(),
+            propertyIds.Select(id => new TailBiteOutbreak { Id = id, PropertyId = id, PropertyLocationId = 10 + id, WorkflowState = Created }).ToList(),
             propertyIds.Select(id => new TailBiteRiskAssessment { Id = id * 100, OutbreakId = id, WorkflowState = Created }).ToList(),
             propertyIds.Select(id => Action(id, id * 100, Today)).ToList()
         );
@@ -80,8 +80,8 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
         {
             var outbreaks = new List<TailBiteOutbreak>
             {
-                new() { Id = 1, PropertyId = 1, LocationId = 10, WorkflowState = Created },                     // open
-                new() { Id = 2, PropertyId = 1, LocationId = 11, ClosedAt = Today.AddDays(-1), WorkflowState = Created } // closed
+                new() { Id = 1, PropertyId = 1, PropertyLocationId = 10, WorkflowState = Created },                     // open
+                new() { Id = 2, PropertyId = 1, PropertyLocationId = 11, ClosedAt = Today.AddDays(-1), WorkflowState = Created } // closed
             };
             var assessments = new List<TailBiteRiskAssessment>
             {
@@ -115,7 +115,7 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
         [Test]
         public void Select_ResponsibleWhoIsAlsoManager_IsListedOnce()
         {
-            var outbreaks = new List<TailBiteOutbreak> { new() { Id = 1, PropertyId = 1, LocationId = 10, WorkflowState = Created } };
+            var outbreaks = new List<TailBiteOutbreak> { new() { Id = 1, PropertyId = 1, PropertyLocationId = 10, WorkflowState = Created } };
             var assessments = new List<TailBiteRiskAssessment> { new() { Id = 100, OutbreakId = 1, WorkflowState = Created } };
             var actions = new List<TailBiteAssessmentAction> { Action(1, 100, Today) };
             var workers = new List<PropertyWorker>
@@ -131,7 +131,7 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
         [Test]
         public void Select_SkipsActionsOfRemovedAssessments()
         {
-            var outbreaks = new List<TailBiteOutbreak> { new() { Id = 1, PropertyId = 1, LocationId = 10, WorkflowState = Created } };
+            var outbreaks = new List<TailBiteOutbreak> { new() { Id = 1, PropertyId = 1, PropertyLocationId = 10, WorkflowState = Created } };
             var assessments = new List<TailBiteRiskAssessment>
             {
                 new() { Id = 100, OutbreakId = 1, WorkflowState = Constants.WorkflowStates.Removed }
@@ -147,7 +147,7 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
         [Test]
         public void Select_RemovedResponsibleWorker_GetsNoReminder_ManagersStillDo()
         {
-            var outbreaks = new List<TailBiteOutbreak> { new() { Id = 1, PropertyId = 1, LocationId = 10, WorkflowState = Created } };
+            var outbreaks = new List<TailBiteOutbreak> { new() { Id = 1, PropertyId = 1, PropertyLocationId = 10, WorkflowState = Created } };
             var assessments = new List<TailBiteRiskAssessment> { new() { Id = 100, OutbreakId = 1, WorkflowState = Created } };
             var actions = new List<TailBiteAssessmentAction> { Action(1, 100, Today) };
             var workers = new List<PropertyWorker>
@@ -164,7 +164,7 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
         [Test]
         public void Select_OnlyRecipientIsRemovedResponsible_YieldsNoRecipients()
         {
-            var outbreaks = new List<TailBiteOutbreak> { new() { Id = 1, PropertyId = 1, LocationId = 10, WorkflowState = Created } };
+            var outbreaks = new List<TailBiteOutbreak> { new() { Id = 1, PropertyId = 1, PropertyLocationId = 10, WorkflowState = Created } };
             var assessments = new List<TailBiteRiskAssessment> { new() { Id = 100, OutbreakId = 1, WorkflowState = Created } };
             var actions = new List<TailBiteAssessmentAction> { Action(1, 100, Today) };
             var workers = new List<PropertyWorker>
