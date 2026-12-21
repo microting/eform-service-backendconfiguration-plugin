@@ -27,6 +27,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using FirebaseAdmin.Messaging;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities;
+using TaskNotificationKinds = Microting.EformBackendConfigurationBase.Infrastructure.Const.TaskNotificationKinds;
 
 namespace ServiceBackendConfigurationPlugin.Infrastructure.TaskReminders;
 
@@ -39,6 +40,7 @@ public static class TaskReminderMessages
 {
     public const string TaskDueType = "task_due";
     public const string TaskWithdrawnType = "task_withdrawn";
+    public const string ControlReminderType = "control_reminder";
     public const string ContractVersion = "1";
 
     /// <summary>Android notification channel and iOS thread of task reminders.</summary>
@@ -116,6 +118,63 @@ public static class TaskReminderMessages
                     ["apns-expiration"] = Epoch(row.PlannedStartUtc)
                 },
                 Aps = new Aps { ThreadId = Channel, Badge = badge }
+            }
+        };
+    }
+
+    /// <summary>
+    /// The tag of a control reminder: <c>control:&lt;event_id&gt;:&lt;plan_day_key&gt;:&lt;planned start UTC
+    /// yyyyMMddTHHmmZ&gt;</c>. Worst case 44 bytes, within APNs' 64-byte collapse-id limit.
+    /// </summary>
+    public static string ControlTag(TaskNotification row) =>
+        $"control:{row.AreaRulePlanningId.ToString(CultureInfo.InvariantCulture)}:{row.PlanDayKey}:"
+        + row.PlannedStartUtc.ToString("yyyyMMdd'T'HHmm'Z'", CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// The message of a reminder row: a control reminder by its Kind, every other Kind (task_due
+    /// included) as the task_due message it always was. A control reminder never carries a badge.
+    /// </summary>
+    public static Message For(TaskNotification row, string fcmToken, DateTime nowUtc, int? badge) =>
+        row.Kind == TaskNotificationKinds.ControlReminder
+            ? ControlReminder(row, fcmToken, nowUtc)
+            : TaskDue(row, fcmToken, nowUtc, badge);
+
+    /// <summary>
+    /// The visible "a control needs a follow-up" reminder for one device token. Title and body come
+    /// from the row. Expires at the planned start (the 20:00 local cutoff); no badge.
+    /// </summary>
+    public static Message ControlReminder(TaskNotification row, string fcmToken, DateTime nowUtc)
+    {
+        var tag = ControlTag(row);
+        return new Message
+        {
+#pragma warning disable CS0618
+            Token = fcmToken,
+#pragma warning restore CS0618
+            Notification = new Notification { Title = row.Title, Body = row.Body },
+            Data = new Dictionary<string, string>
+            {
+                ["type"] = ControlReminderType,
+                ["v"] = ContractVersion,
+                ["event_id"] = row.AreaRulePlanningId.ToString(CultureInfo.InvariantCulture),
+                ["plan_day_key"] = row.PlanDayKey,
+                ["property_id"] = row.PropertyId.ToString(CultureInfo.InvariantCulture),
+                ["tag"] = tag
+            },
+            Android = new AndroidConfig
+            {
+                Priority = Priority.High,
+                TimeToLive = Until(row.PlannedStartUtc, nowUtc),
+                Notification = new AndroidNotification { ChannelId = Channel, Tag = tag }
+            },
+            Apns = new ApnsConfig
+            {
+                Headers = new Dictionary<string, string>
+                {
+                    ["apns-collapse-id"] = tag,
+                    ["apns-expiration"] = Epoch(row.PlannedStartUtc)
+                },
+                Aps = new Aps { ThreadId = Channel }
             }
         };
     }

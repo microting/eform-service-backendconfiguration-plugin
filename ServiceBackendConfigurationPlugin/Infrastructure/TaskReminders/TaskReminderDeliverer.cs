@@ -36,6 +36,7 @@ using Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities;
 using Microting.EformBackendConfigurationBase.Infrastructure.Enum;
 using Microting.EformBackendConfigurationBase.Infrastructure.Helpers;
 using ServiceBackendConfigurationPlugin.Infrastructure.SendLog;
+using TaskNotificationKinds = Microting.EformBackendConfigurationBase.Infrastructure.Const.TaskNotificationKinds;
 
 namespace ServiceBackendConfigurationPlugin.Infrastructure.TaskReminders;
 
@@ -196,6 +197,16 @@ public sealed class TaskReminderDeliverer
     {
         var withdraw = row.State == TaskNotificationState.Withdrawing;
         var now = _utcNow();
+
+        if (withdraw && row.Kind == TaskNotificationKinds.ControlReminder)
+        {
+            // Control reminders are never withdrawn (the plugin never plans one): close the row the way a
+            // withdraw with nobody to tell is closed, and send no task_withdrawn.
+            await MarkAsync(row, "withdrawn", TaskNotificationOutbox.MarkWithdrawnAsync(db, row, now, cancellationToken),
+                tally, t => t.Withdrawn++).ConfigureAwait(false);
+            return;
+        }
+
         var giveUpAt = withdraw ? row.PlannedStartUtc + WithdrawWindow : row.PlannedStartUtc;
 
         if (now >= giveUpAt)
@@ -211,7 +222,8 @@ public sealed class TaskReminderDeliverer
             .ConfigureAwait(false);
 
         // Read once per reminder, and only when some phone can show it (released apps never opt in).
-        var badge = !withdraw && tokens.Any(t => t.AppBadge)
+        // Control reminders carry no badge, so skip the count read.
+        var badge = !withdraw && row.Kind != TaskNotificationKinds.ControlReminder && tokens.Any(t => t.AppBadge)
             ? await BadgeCountAsync(db, row, now, cancellationToken).ConfigureAwait(false)
             : null;
 
@@ -241,7 +253,7 @@ public sealed class TaskReminderDeliverer
             var messages = chunk
                 .Select(t => withdraw
                     ? TaskReminderMessages.TaskWithdrawn(row, t.FcmToken, sendNow)
-                    : TaskReminderMessages.TaskDue(row, t.FcmToken, sendNow, t.AppBadge ? badge : null))
+                    : TaskReminderMessages.For(row, t.FcmToken, sendNow, t.AppBadge ? badge : null))
                 .ToList();
 
             IReadOnlyList<TaskReminderSendOutcome> outcomes;
