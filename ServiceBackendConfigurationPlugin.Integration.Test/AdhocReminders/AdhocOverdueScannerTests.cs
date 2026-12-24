@@ -77,6 +77,16 @@ public class AdhocOverdueScannerTests : AdhocOutboxTestBase
     }
 
     [Test]
+    public async Task PushSettingMissing_WritesRows()
+    {
+        await SetSettingAsync(AdhocOverdueScanner.DispatchPushEnabledKey, null);
+        await TaskAsync(t => { t.DeadlineDate = Today; t.DeadlineTimeMinutes = 630; }, Site, OtherSite);
+
+        Assert.That(await ScanAsync(), Is.EqualTo(2));
+        Assert.That(await RowsAsync(AdhocNotificationType.Overdue), Has.Count.EqualTo(2));
+    }
+
+    [Test]
     public async Task TimedDeadline_NotYetPassed_WritesNothing()
     {
         await TaskAsync(t => { t.DeadlineDate = Today; t.DeadlineTimeMinutes = 690; });

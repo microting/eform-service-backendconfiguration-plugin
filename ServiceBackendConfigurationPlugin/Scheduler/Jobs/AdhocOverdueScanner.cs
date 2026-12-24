@@ -60,7 +60,7 @@ public sealed class AdhocOverdueScanner(IAdhocGroupMembers groups, IAdhocSiteLan
     /// <summary>Writes the due Overdue rows; returns how many this call inserted.</summary>
     internal async Task<int> ScanAsync(BackendConfigurationPnDbContext db, DateTime nowUtc)
     {
-        if (!await FlagAsync(db, DispatchPushEnabledKey))
+        if (!await AdhocPushFlags.IsOnAsync(db, DispatchPushEnabledKey))
         {
             return 0;
         }
@@ -170,12 +170,6 @@ public sealed class AdhocOverdueScanner(IAdhocGroupMembers groups, IAdhocSiteLan
                 .Select(n => n.DedupeKey)
                 .ToListAsync())
             .ToHashSet();
-    }
-
-    private static async Task<bool> FlagAsync(BackendConfigurationPnDbContext db, string name)
-    {
-        var value = await ValueAsync(db, name);
-        return bool.TryParse(value?.Trim(), out var on) && on;
     }
 
     private static async Task<int> MorningMinutesAsync(BackendConfigurationPnDbContext db) =>
