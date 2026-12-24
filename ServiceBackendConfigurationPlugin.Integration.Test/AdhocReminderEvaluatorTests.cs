@@ -161,13 +161,22 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
         }
 
         [Test]
-        public void Visible_LateCatchUpStillFiresDaysAfter()
+        public void Visible_LateCatchUpFiresWithin24h_NotBeyond()
         {
             var task = VisibleReminderTask(Monday);
 
             Assert.That(
-                AdhocReminderEvaluator.DueVisibleReminderInstant(task, Monday.AddDays(4).AddHours(12)),
+                AdhocReminderEvaluator.DueVisibleReminderInstant(task, Monday.AddHours(8 + 2)),
                 Is.EqualTo(Monday.AddHours(8)));
+            Assert.That(
+                AdhocReminderEvaluator.DueVisibleReminderInstant(task, Monday.AddHours(8 + 24)),
+                Is.EqualTo(Monday.AddHours(8)), "exactly 24 h is still inside the window");
+            Assert.That(
+                AdhocReminderEvaluator.DueVisibleReminderInstant(task, Monday.AddHours(8 + 24).AddMinutes(1)),
+                Is.Null);
+            Assert.That(
+                AdhocReminderEvaluator.DueVisibleReminderInstant(task, Monday.AddDays(3).AddHours(12)),
+                Is.Null, "a reminder 3 days old is dropped, not sent late");
         }
 
         // --- deadline reminder, fire once (Repeat == 0) -----------------
@@ -210,13 +219,23 @@ namespace ServiceBackendConfigurationPlugin.Integration.Test
         }
 
         [Test]
-        public void DeadlineOnce_LateCatchUpStillFires()
+        public void DeadlineOnce_LateCatchUpFiresWithin24h_NotBeyond()
         {
             var task = DeadlineReminderTask(Friday);
 
-            Assert.That(
-                DueDeadline(task, Sunday.AddHours(14)),
-                Is.EqualTo(Friday.AddHours(8)));
+            Assert.That(DueDeadline(task, Friday.AddHours(8 + 2)), Is.EqualTo(Friday.AddHours(8)));
+            Assert.That(DueDeadline(task, Saturday.AddHours(8)), Is.EqualTo(Friday.AddHours(8)));
+            Assert.That(DueDeadline(task, Saturday.AddHours(8).AddMinutes(1)), Is.Null);
+            Assert.That(DueDeadline(DeadlineReminderTask(Monday), Monday.AddDays(3).AddHours(9)), Is.Null,
+                "a reminder 3 days overdue is dropped, not sent late");
+        }
+
+        [Test]
+        public void DeadlineRepeat_IsNotLimitedByTheCatchUpWindow()
+        {
+            var task = DeadlineReminderTask(Monday, repeat: 1);
+
+            Assert.That(DueDeadline(task, Friday.AddHours(9)), Is.EqualTo(Friday.AddHours(8)));
         }
 
         [Test]

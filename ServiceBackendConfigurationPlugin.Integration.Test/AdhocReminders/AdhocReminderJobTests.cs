@@ -457,6 +457,64 @@ public class AdhocReminderJobTests
         Assert.That(_sender.Sent, Is.Empty);
     }
 
+    // ---------------------------------------------------------------- stale one-shots
+
+    [Test]
+    public async Task OneShotDeadlineReminder_ThreeDaysOverdue_IsNotSent_AndNothingIsMarked()
+    {
+        var task = await AssignedTaskWithTokenAsync(x =>
+        {
+            x.DeadlineDate = new DateOnly(2026, 12, 9);
+            x.DeadlineReminder = true;
+        });
+
+        await RunAtAsync(new DateTime(2026, 12, 12, 9, 0, 0));
+
+        Assert.That(_sender.Sent, Is.Empty);
+        Assert.That((await ReloadAsync(task.Id)).LastDeadlineReminderSentAt, Is.Null);
+    }
+
+    [Test]
+    public async Task OneShotDeadlineReminder_TwoHoursOverdue_IsSentOnce()
+    {
+        await AssignedTaskWithTokenAsync(x =>
+        {
+            x.DeadlineDate = new DateOnly(2026, 12, 9);
+            x.DeadlineReminder = true;
+        });
+
+        await RunAtAsync(new DateTime(2026, 12, 9, 10, 0, 0));
+        await RunAtAsync(new DateTime(2026, 12, 9, 11, 0, 0));
+
+        Assert.That(_sender.Sent, Has.Count.EqualTo(1));
+    }
+
+    [Test]
+    public async Task VisibleFromReminder_ThreeDaysOld_IsNotSent()
+    {
+        await AssignedTaskWithTokenAsync(MakeDueVisible);
+
+        await RunAtAsync(new DateTime(2026, 12, 12, 9, 0, 0));
+
+        Assert.That(_sender.Sent, Is.Empty);
+    }
+
+    [Test]
+    public async Task WeekdayRepeatReminder_ThreeDaysAfterTheDeadline_StillFiresToday()
+    {
+        // 2026-12-09 is a Wednesday; Saturday 12-12 is skipped, Monday 12-14 fires its own slot.
+        await AssignedTaskWithTokenAsync(x =>
+        {
+            x.DeadlineDate = new DateOnly(2026, 12, 9);
+            x.DeadlineReminder = true;
+            x.DeadlineReminderRepeat = 1;
+        });
+
+        await RunAtAsync(new DateTime(2026, 12, 14, 9, 0, 0));
+
+        Assert.That(_sender.Sent, Has.Count.EqualTo(1));
+    }
+
     // ---------------------------------------------------------------- gates
 
     [Test]
