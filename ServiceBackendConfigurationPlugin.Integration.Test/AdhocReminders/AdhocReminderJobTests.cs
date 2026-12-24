@@ -459,17 +459,11 @@ public class AdhocReminderJobTests
 
     // ---------------------------------------------------------------- gates
 
-    [TestCase(null)]
-    [TestCase("false")]
-    [TestCase("not-a-bool")]
-    public async Task FeatureFlagOff_SendsNothing_AndWritesNoMarker(string flag)
+    [Test]
+    public async Task FeatureFlagFalse_SendsNothing()
     {
         await RemoveSettingAsync(AdhocReminderJob.FeatureFlagKey);
-
-        if (flag != null)
-        {
-            await SetSettingAsync(AdhocReminderJob.FeatureFlagKey, flag);
-        }
+        await SetSettingAsync(AdhocReminderJob.FeatureFlagKey, "false");
 
         var task = await AssignedTaskWithTokenAsync(MakeDueVisible);
 
@@ -478,6 +472,24 @@ public class AdhocReminderJobTests
         Assert.That(_sender.Sent, Is.Empty);
         Assert.That(_sender.Prepared, Is.Empty, "the credential is not even applied");
         Assert.That((await ReloadAsync(task.Id)).LastVisibleReminderSentAt, Is.Null);
+    }
+
+    [TestCase(null)]
+    [TestCase("not-a-bool")]
+    public async Task FeatureFlagMissingOrUnparsable_StillReminds(string flag)
+    {
+        await RemoveSettingAsync(AdhocReminderJob.FeatureFlagKey);
+
+        if (flag != null)
+        {
+            await SetSettingAsync(AdhocReminderJob.FeatureFlagKey, flag);
+        }
+
+        await AssignedTaskWithTokenAsync(MakeDueVisible);
+
+        await RunAtAsync(new DateTime(2026, 12, 9, 8, 0, 0));
+
+        Assert.That(_sender.Sent, Has.Count.EqualTo(1));
     }
 
     [Test]
