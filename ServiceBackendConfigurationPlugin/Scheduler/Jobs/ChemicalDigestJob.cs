@@ -132,13 +132,16 @@ public class ChemicalDigestJob(
         var propertyIds = settings.Select(s => s.PropertyId).ToList();
         var placements = await (
                 from pl in db.ChemicalPlacements
-                join l in db.ChemicalLocations on pl.LocationId equals l.Id
+                // A placement is read by its area (a Kemi place is a shared area), whatever the area's state.
+                join l in db.PropertyLocations on pl.PropertyLocationId equals l.Id
                 where propertyIds.Contains(l.PropertyId)
                       && pl.RemovedAt == null
                       && pl.WorkflowState != Constants.WorkflowStates.Removed
-                select new { l.PropertyId, pl.Id, pl.ChemicalId, LocationName = l.Name, pl.PlacementNote, pl.RegisteredAt, pl.MovedFromPlacementId })
+                select new { l.PropertyId, pl.Id, pl.ChemicalId, pl.PropertyLocationId, pl.PlacementNote, pl.RegisteredAt, pl.MovedFromPlacementId })
             .AsNoTracking()
             .ToListAsync();
+        // The digest names each placement's place by its path ("Stald 1 › Kemirum").
+        var paths = await ChemicalPlacePaths.LoadAsync(db, propertyIds);
         var register = await ChemicalRegisterFactsReader.LoadAsync(
             chemicalDbContextHelper, placements.Select(p => p.ChemicalId).Distinct().ToList());
         if (register == null)
@@ -151,7 +154,7 @@ public class ChemicalDigestJob(
         var properties = settings
             .Select(s => new ChemicalDigestProperty(s.PropertyId, s.Name, ChemicalDigestRecipients.Parse(s.DigestRecipients),
                 placements.Where(p => p.PropertyId == s.PropertyId)
-                    .Select(p => new ChemicalDigestPlacement(p.Id, p.ChemicalId, p.LocationName, p.PlacementNote,
+                    .Select(p => new ChemicalDigestPlacement(p.Id, p.ChemicalId, paths.GetValueOrDefault(p.PropertyLocationId, string.Empty), p.PlacementNote,
                         // EF returns DateTimeKind.Unspecified from MariaDB; the column holds UTC.
                         DateTime.SpecifyKind(p.RegisteredAt, DateTimeKind.Utc), p.MovedFromPlacementId))
                     .ToList()))
