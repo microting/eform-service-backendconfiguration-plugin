@@ -150,7 +150,8 @@ public class ChemicalAlertJob(
 
         var open = await (
                 from placement in db.ChemicalPlacements
-                join location in db.ChemicalLocations on placement.LocationId equals location.Id
+                // A placement is read by its area (a Kemi place is a shared area), whatever the area's state.
+                join location in db.PropertyLocations on placement.PropertyLocationId equals location.Id
                 join property in db.Properties on location.PropertyId equals property.Id
                 where placement.RemovedAt == null
                       && placement.WorkflowState != Constants.WorkflowStates.Removed

@@ -119,7 +119,7 @@ public class ChemicalAlertJobTests : ChemicalJobTestBase
 
         // A second chemical becomes due, but today's run already happened.
         var second = await AddChemicalAsync("Basta", possession: SixMonthsAway);
-        await CreatePlacementAsync(placement.LocationId, second, 5);
+        await CreatePlacementAsync(placement.PropertyLocationId, second, 5);
         _time.Now = new DateTimeOffset(2026, 10, 1, 7, 1, 0, TimeSpan.Zero);
         await job.RunAsync();
         Assert.That(await LogsAsync(), Has.Count.EqualTo(1));
