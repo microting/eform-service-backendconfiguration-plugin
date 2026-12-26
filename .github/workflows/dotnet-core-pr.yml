@@ -7,13 +7,18 @@ on:
     - '**.md'
     - '.github/**'
 
+concurrency:
+  # Cancel superseded runs of the same PR; any other event gets its own run_id group and is never cancelled.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
+      timeout-minutes: 5
       with:
-        fetch-depth: 0
         path: eform-service-backendconfiguration-plugin
     - name: Create docker network
       run: docker network create --driver bridge data
@@ -27,29 +32,29 @@ jobs:
         docker run -d --hostname my-rabbit --name some-rabbit --network data -p 5672:5672 -e RABBITMQ_DEFAULT_USER=admin -e RABBITMQ_DEFAULT_PASS=password rabbitmq:latest
     - name: 'Preparing Debian Service checkout'
       uses: actions/checkout@v4
+      timeout-minutes: 5
       with:
-        fetch-depth: 0
         repository: microting/eform-debian-service
         ref: stable
         path: eform-debian-service
     - name: 'Preparing items planning checkout'
       uses: actions/checkout@v4
+      timeout-minutes: 5
       with:
-        fetch-depth: 0
         repository: microting/eform-service-items-planning-plugin
         ref: stable
         path: eform-service-items-planning-plugin
     - name: 'Preparing workflow checkout'
       uses: actions/checkout@v4
+      timeout-minutes: 5
       with:
-        fetch-depth: 0
         repository: microting/eform-service-workflow-plugin
         ref: stable
         path: eform-service-workflow-plugin
     - name: 'Preparing TimePlanning checkout'
       uses: actions/checkout@v4
+      timeout-minutes: 5
       with:
-        fetch-depth: 0
         repository: microting/eform-service-timeplanning-plugin
         ref: stable
         path: eform-service-timeplanning-plugin
