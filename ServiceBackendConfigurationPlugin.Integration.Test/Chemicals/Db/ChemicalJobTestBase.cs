@@ -7,6 +7,8 @@ using ChemicalsBase.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microting.eFormApi.BasePn.Infrastructure.Database.Entities;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data;
+using LocationModule = Microting.EformBackendConfigurationBase.Infrastructure.Const.LocationModule;
+using PropertyLocationKind = Microting.EformBackendConfigurationBase.Infrastructure.Const.PropertyLocationKind;
 using Microting.EformBackendConfigurationBase.Infrastructure.Data.Entities;
 using Microting.EformBackendConfigurationBase.Infrastructure.Enum;
 using NUnit.Framework;
@@ -38,7 +40,7 @@ public abstract class ChemicalJobTestBase
         await Db.ChemicalAlertLogs.ExecuteDeleteAsync();
         await Db.ChemicalStockEntries.ExecuteDeleteAsync();
         await Db.ChemicalPlacements.ExecuteDeleteAsync();
-        await Db.ChemicalLocations.ExecuteDeleteAsync();
+        await Db.ChemicalPlaceDetails.ExecuteDeleteAsync();
         await Db.ChemicalPropertySettings.ExecuteDeleteAsync();
         await Db.ChemicalWorkerPermissions.ExecuteDeleteAsync();
         await Db.DeviceTokens.ExecuteDeleteAsync();
@@ -70,23 +72,35 @@ public abstract class ChemicalJobTestBase
         return property;
     }
 
-    protected async Task<ChemicalLocation> CreateLocationAsync(int propertyId, string name = "Kemirum")
+    /// <summary>
+    /// A Kemi place (R15): a top-level shared area with a Chemicals module row and a Kemi details row. Areas are not
+    /// cleared between tests (they are shared tables); each test only uses the ids it created.
+    /// </summary>
+    protected async Task<PropertyLocation> CreateLocationAsync(int propertyId, string name = "Kemirum")
     {
-        var location = new ChemicalLocation
+        var area = new PropertyLocation
         {
-            PropertyId = propertyId, Name = name, SortOrder = 1, CreatedByUserId = 1, UpdatedByUserId = 1,
+            PropertyId = propertyId, Kind = PropertyLocationKind.Room, Name = name, CreatedByUserId = 1, UpdatedByUserId = 1,
         };
-        await location.Create(Db);
-        return location;
+        await area.Create(Db);
+        await new PropertyLocationModule
+        {
+            PropertyLocationId = area.Id, Module = LocationModule.Chemicals, CreatedByUserId = 1, UpdatedByUserId = 1,
+        }.Create(Db);
+        await new ChemicalPlaceDetail
+        {
+            PropertyLocationId = area.Id, SortOrder = 1, CreatedByUserId = 1, UpdatedByUserId = 1,
+        }.Create(Db);
+        return area;
     }
 
     protected async Task<ChemicalPlacement> CreatePlacementAsync(
-        int locationId, int chemicalId, int? observedStatus = 5, int? movedFromPlacementId = null,
+        int propertyLocationId, int chemicalId, int? observedStatus = 5, int? movedFromPlacementId = null,
         DateTime? registeredAt = null, string note = "Hylde 2")
     {
         var placement = new ChemicalPlacement
         {
-            LocationId = locationId, ChemicalId = chemicalId, PlacementNote = note,
+            PropertyLocationId = propertyLocationId, ChemicalId = chemicalId, PlacementNote = note,
             RegisteredByUserId = 3, RegisteredAt = registeredAt ?? new DateTime(2026, 9, 1, 8, 0, 0, DateTimeKind.Utc),
             ObservedStatus = observedStatus, MovedFromPlacementId = movedFromPlacementId,
             CreatedByUserId = 3, UpdatedByUserId = 3,
