@@ -41,13 +41,19 @@ namespace ServiceBackendConfigurationPlugin.Infrastructure.Helpers;
 /// <c>DeadlineReminderRepeat == 1</c> ("hverdage") re-fires every weekday
 /// (Mon-Fri) after the deadline until the task is completed/archived; the
 /// per-day marker comparison gives once-per-day idempotency. Repeat == 0
-/// fires once (late catch-up allowed — the instant is fixed, so a task
-/// evaluated after its instant still fires until the marker is set).
+/// fires once (late catch-up allowed for up to <see cref="StaleAfter"/> after the instant, until the marker is set).
 ///
 /// Kept free of DbContext/clock/Firebase dependencies so it is unit-testable.
 /// </summary>
 public static class AdhocReminderEvaluator
 {
+    /// <summary>
+    /// A one-shot reminder whose instant is older than this is dropped, never sent late (no catch-up burst when
+    /// the push is switched on for a tenant that never wrote markers). Nothing is marked: the instant only gets
+    /// older, so the in-memory check stays false on every later tick.
+    /// </summary>
+    internal static readonly TimeSpan StaleAfter = TimeSpan.FromHours(24);
+
     /// <summary>
     /// Returns the due instant for the visible-from reminder when a send is
     /// currently due, otherwise null.
@@ -60,7 +66,7 @@ public static class AdhocReminderEvaluator
         }
 
         var dueInstant = task.VisibleFrom.Value.Date.AddMinutes(task.VisibleReminderTimeMinutes);
-        if (now < dueInstant)
+        if (now < dueInstant || now - dueInstant > StaleAfter)
         {
             return null;
         }
@@ -93,9 +99,13 @@ public static class AdhocReminderEvaluator
 
         if (task.DeadlineReminderRepeat != 1)
         {
-            // Fire once. The instant is fixed at the deadline date, so a
-            // missed hour (or a whole missed day) still catches up until the
-            // marker is written.
+            // Fire once. The instant is fixed at the deadline date, so a missed hour still catches up until
+            // the marker is written, but not past StaleAfter.
+            if (now - firstInstant > StaleAfter)
+            {
+                return null;
+            }
+
             return IsMarkerStale(task.LastDeadlineReminderSentAt, LegacyMarkerFloor(task, firstInstant))
                 ? firstInstant
                 : null;

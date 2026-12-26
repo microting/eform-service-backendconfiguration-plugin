@@ -52,8 +52,8 @@ namespace ServiceBackendConfigurationPlugin.Scheduler.Jobs;
 /// Runs on the same hourly <c>_scheduleTimer</c> as <see cref="SearchListJob"/>
 /// (see <c>Core.ConfigureScheduler</c>). Feature-flag gated via the
 /// <c>BackendConfigurationSettings:AdhocReminderPushEnabled</c>
-/// PluginConfigurationValues row (same convention as
-/// ComplianceOverdueMovementEnabled) — exits quietly when disabled/unset.
+/// PluginConfigurationValues row — on unless a
+/// parseable <c>false</c> is stored (<see cref="AdhocPushFlags"/>); exits quietly only when set false.
 ///
 /// Due evaluation is delegated to <see cref="AdhocReminderEvaluator"/> in
 /// tenant-local wall-clock time: the tenant zone comes from
@@ -234,9 +234,7 @@ public class AdhocReminderJob : IJob
     {
         await using var db = _dbContextHelper.GetDbContext();
 
-        var featureFlag = await db.PluginConfigurationValues
-            .FirstOrDefaultAsync(x => x.Name == FeatureFlagKey);
-        if (featureFlag == null || !bool.TryParse(featureFlag.Value, out var isEnabled) || !isEnabled)
+        if (!await AdhocPushFlags.IsOnAsync(db, FeatureFlagKey))
         {
             return;
         }
